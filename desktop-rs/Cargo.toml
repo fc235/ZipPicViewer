@@ -1,6 +1,6 @@
 [package]
 name = "zip_pic_viewer_desktop"
-version = "1.9.0"
+version = "1.9.1"
 edition = "2021"
 description = "Fast native Rust archive image viewer with waterfall, split volumes, smart episodes, password book, and private space"
 
