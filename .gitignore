@@ -1,0 +1,21 @@
+# Android / Gradle
+.gradle/
+app/build/
+build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Rust Desktop
+desktop-rs/target/
+
+# Compiled release binaries (distribute via GitHub Releases instead of git history)
+*.apk
+*.aab
+*.exe
+*.pdb

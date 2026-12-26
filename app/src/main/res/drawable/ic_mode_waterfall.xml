@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Staggered 2-column waterfall icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M3,4C3,3.45 3.45,3 4,3H10.5C11.05,3 11.5,3.45 11.5,4V12.5C11.5,13.05 11.05,13.5 10.5,13.5H4C3.45,13.5 3,13.05 3,12.5V4ZM12.5,4C12.5,3.45 12.95,3 13.5,3H20C20.55,3 21,3.45 21,4V8.5C21,9.05 20.55,9.5 20,9.5H13.5C12.95,9.5 12.5,9.05 12.5,8.5V4ZM3,15.5C3,14.95 3.45,14.5 4,14.5H10.5C11.05,14.5 11.5,14.95 11.5,15.5V20C11.5,20.55 11.05,21 10.5,21H4C3.45,21 3,20.55 3,20V15.5ZM12.5,11.5C12.5,10.95 12.95,10.5 13.5,10.5H20C20.55,10.5 21,10.95 21,11.5V20C21,20.55 20.55,21 20,21H13.5C12.95,21 12.5,20.55 12.5,20V11.5Z" />
+</vector>

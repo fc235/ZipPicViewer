@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Vertical continuous stream icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5,3H19C19.55,3 20,3.45 20,4V10C20,10.55 19.55,11 19,11H5C4.45,11 4,10.55 4,10V4C4,3.45 4.45,3 5,3ZM5,13H19C19.55,13 20,13.45 20,14V20C20,20.55 19.55,21 19,21H5C4.45,21 4,20.55 4,20V14C4,13.45 4.45,13 5,13Z" />
+</vector>
