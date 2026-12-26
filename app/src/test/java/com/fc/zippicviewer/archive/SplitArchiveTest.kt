@@ -8,6 +8,7 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -15,7 +16,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.Random
+import java.util.zip.GZIPOutputStream
 
 class SplitArchiveTest {
 
@@ -201,6 +204,66 @@ class SplitArchiveTest {
     }
 
     @Test
+    fun tarIndexesLocalAndDirectStreamsAndKeepsDuplicateNamesDistinct() {
+        val file = tempFolder.newFile("photos.tar")
+        val longPath = "目录/" + "a".repeat(120) + ".jpg"
+        val pages = listOf("old!", "second", "last")
+        TarArchiveOutputStream(file.outputStream()).use { tar ->
+            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+            tar.setAddPaxHeadersForNonAsciiNames(true)
+            listOf("same.jpg", "readme.txt", longPath, "same.jpg").forEachIndexed { i, path ->
+                val bytes = listOf(pages[0], "skip", pages[1], pages[2])[i].toByteArray()
+                tar.putArchiveEntry(TarArchiveEntry(path).apply { size = bytes.size.toLong() })
+                tar.write(bytes)
+                tar.closeArchiveEntry()
+            }
+        }
+        val input = file.inputStream()
+        checkNotNull(ArchiveRepository.tryOpenDirect(input, file.name, null)).use { direct ->
+            ArchiveRepository.openLocalSelection(listOf(file)).use { local ->
+                assertTrue(tempFolder.root.listFiles()!!.none { it.isDirectory })
+                RandomAccessFile(file, "rw").use { it.seek(512); it.writeBytes("new!") }
+                for (reader in listOf(direct, local)) {
+                    val entries = reader.listImages()
+                    assertEquals(listOf("same.jpg", longPath, "same.jpg"), entries.map { it.displayPath })
+                    for (i in listOf(2, 0, 1, 2)) {
+                        val expected = if (i == 0) "new!" else pages[i]
+                        assertEquals(expected, reader.readEntryBytes(entries[i])!!.decodeToString())
+                    }
+                }
+            }
+        }
+        assertFalse(input.channel.isOpen)
+        RandomAccessFile(file, "rw").use { it.setLength(514) }
+        val broken = file.inputStream()
+        assertEquals(null, ArchiveRepository.tryOpenDirect(broken, file.name, null))
+        assertFalse(broken.channel.isOpen)
+    }
+
+    @Test
+    fun gzipTarStillExtractsAndCleansUpSingleAndSplitArchives() {
+        val file = tempFolder.newFile("pages.tgz")
+        val bytes = ByteArray(16000).also { Random(812).nextBytes(it) }
+        TarArchiveOutputStream(GZIPOutputStream(file.outputStream())).use { tar ->
+            tar.putArchiveEntry(TarArchiveEntry("001.jpg").apply { size = bytes.size.toLong() })
+            tar.write(bytes)
+            tar.closeArchiveEntry()
+        }
+        val input = file.inputStream()
+        assertEquals(null, ArchiveRepository.tryOpenDirect(input, "renamed.tar", null))
+        assertFalse(input.channel.isOpen)
+        val parts = splitFileBySize(file, "compressed.tar.gz", 3091)
+        for (files in listOf(listOf(file), parts)) {
+            val parent = files.first().parentFile!!
+            val before = parent.listFiles()!!.toSet()
+            ArchiveRepository.openLocalSelection(files).use { reader ->
+                assertArrayEquals(bytes, reader.readEntryBytes(reader.listImages().single()))
+            }
+            assertEquals(before, parent.listFiles()!!.toSet())
+        }
+    }
+
+    @Test
     fun readsNumericSplitTarEndToEnd() {
         val img1 = ByteArray(10_000) { (it * 5).toByte() }
         val fullTar = tempFolder.newFile("origin.tar")
@@ -211,7 +274,7 @@ class SplitArchiveTest {
             tos.closeArchiveEntry()
         }
 
-        val parts = splitFileBySize(fullTar, "bundle.tar", chunkSize = 4_000)
+        val parts = splitFileBySize(fullTar, "bundle.tar", chunkSize = 400)
         assertTrue(parts.size >= 3)
 
         val resolved = SplitVolumeHelper.resolveSelection(parts) { it.name }
@@ -223,6 +286,7 @@ class SplitArchiveTest {
         ).use { reader ->
             val images = reader.listImages()
             assertEquals(1, images.size)
+            assertTrue(parts.first().parentFile!!.listFiles()!!.none { it.isDirectory })
             assertArrayEquals(img1, reader.readEntryBytes(images[0]))
         }
     }

@@ -7,11 +7,11 @@
     android:clickable="true"
     android:focusable="true"
     app:cardBackgroundColor="@color/bg_surface"
-    app:cardCornerRadius="14dp"
+    app:cardCornerRadius="18dp"
     app:cardElevation="0dp"
     app:rippleColor="@color/accent_soft"
     app:strokeColor="@color/divider"
-    app:strokeWidth="1dp">
+    app:strokeWidth="0dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -19,13 +19,13 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingHorizontal="14dp"
-        android:paddingVertical="12dp">
+        android:paddingVertical="15dp">
 
         <FrameLayout
             android:id="@+id/iconBadgeContainer"
             android:layout_width="42dp"
             android:layout_height="42dp"
-            android:background="@color/accent_soft">
+            android:background="@drawable/bg_history_icon">
 
             <ImageView
                 android:id="@+id/ivArchiveIcon"
@@ -63,7 +63,21 @@
                 android:singleLine="true"
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
+            <ProgressBar
+                android:id="@+id/readingProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="7dp"
+                android:progressBackgroundTint="#32FFFFFF"
+                android:progressTint="@color/accent_primary" />
         </LinearLayout>
 
+        <ImageView
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_marginStart="8dp"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_next" />
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

@@ -12,25 +12,28 @@ import net.lingala.zip4j.model.FileHeader as Zip4jFileHeader
 import org.apache.commons.compress.PasswordRequiredException
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.tar.TarFile
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
-import java.io.InputStream
-import java.io.SequenceInputStream
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
-import java.util.Collections
+import java.util.UUID
+import java.util.zip.ZipEntry
 
 class ArchivePasswordRequiredException(
     val isWrongPassword: Boolean,
@@ -74,6 +77,49 @@ object ImageFileFilter {
     }
 }
 
+// Commons Compress probes backwards for the ZIP footer and then reads each directory
+// record in small pieces. Only buffer this phase. Pages still come from the live file.
+private class ZipDirectoryChannel(private val source: SeekableByteChannel) : SeekableByteChannel by source {
+    private var cursor = 0L
+    private var windowStart = 0L
+    private var window: ByteBuffer? = ByteBuffer.allocate(64 * 1024).apply { limit(0) }
+
+    fun finishIndex() {
+        window = null
+    }
+
+    override fun position(): Long = cursor
+
+    override fun position(newPosition: Long): SeekableByteChannel {
+        require(newPosition >= 0)
+        cursor = newPosition
+        return this
+    }
+
+    override fun read(dst: ByteBuffer): Int {
+        if (!dst.hasRemaining()) return 0
+        val buffer = window
+        if (buffer == null) {
+            val count = source.position(cursor).read(dst)
+            if (count > 0) cursor += count
+            return count
+        }
+        if (cursor < windowStart || cursor - windowStart >= buffer.limit()) {
+            windowStart = cursor - cursor % buffer.capacity()
+            source.position(windowStart)
+            buffer.clear()
+            while (buffer.hasRemaining() && source.read(buffer) > 0) Unit
+            buffer.flip()
+            if (cursor - windowStart >= buffer.limit()) return -1
+        }
+        val offset = (cursor - windowStart).toInt()
+        val count = minOf(dst.remaining(), buffer.limit() - offset)
+        dst.put(buffer.array(), offset, count)
+        cursor += count
+        return count
+    }
+}
+
 class ZipArchiveReader private constructor(
     private val zipFile: ZipFile,
     override val archiveName: String,
@@ -81,7 +127,7 @@ class ZipArchiveReader private constructor(
 ) : ArchiveReader {
 
     constructor(file: File, archiveName: String) : this(
-        zipFile = ZipFile.Builder().setFile(file).get(),
+        zipFile = ZipFile.Builder().setFile(file).setIgnoreLocalFileHeader(true).get(),
         archiveName = archiveName,
         extraCloseables = emptyList()
     )
@@ -91,7 +137,12 @@ class ZipArchiveReader private constructor(
         archiveName: String,
         extraCloseables: List<Closeable> = emptyList()
     ) : this(
-        zipFile = ZipFile.Builder().setSeekableByteChannel(channel).get(),
+        // Commons Compress needs the original split channel for volume-relative offsets.
+        zipFile = if (channel is FileChannel) {
+            openDocumentZip(channel)
+        } else {
+            ZipFile.Builder().setSeekableByteChannel(channel).get()
+        },
         archiveName = archiveName,
         extraCloseables = listOf(channel) + extraCloseables
     )
@@ -141,7 +192,15 @@ class ZipArchiveReader private constructor(
         val ze = entryMap[entry.id] ?: return null
         return synchronized(lock) {
             zipFile.getInputStream(ze).use { input ->
-                input.readBytes()
+                // Avoid repeated small reads over a document provider and a second copy
+                // of the whole page. Bound allocations based on untrusted ZIP metadata.
+                if (ze.method == ZipEntry.STORED && ze.size == ze.compressedSize &&
+                    ze.size in 1..MAX_PREALLOCATED_PAGE_BYTES
+                ) {
+                    ByteArray(ze.size.toInt()).also { DataInputStream(input).readFully(it) }
+                } else {
+                    input.readBytes()
+                }
             }
         }
     }
@@ -154,6 +213,14 @@ class ZipArchiveReader private constructor(
     }
 
     companion object {
+        private const val MAX_PREALLOCATED_PAGE_BYTES = 16L * 1024 * 1024
+
+        internal fun openDocumentZip(channel: SeekableByteChannel): ZipFile {
+            val buffered = ZipDirectoryChannel(channel)
+            return ZipFile.Builder().setSeekableByteChannel(buffered)
+                .setIgnoreLocalFileHeader(true).get().also { buffered.finishIndex() }
+        }
+
         internal val gbkCharset: Charset = runCatching {
             Charset.forName("GB18030")
         }.getOrElse {
@@ -280,9 +347,9 @@ class EncryptedZipArchiveReader(
     override fun listImages(): List<ImageEntry> = images
 
     override fun readEntryBytes(entry: ImageEntry): ByteArray? {
-        probeCache.remove(entry.id)?.let { return it }
         val fh = headerMap[entry.id] ?: return null
         return synchronized(lock) {
+            probeCache.remove(entry.id)?.let { return it }
             zip4jFile.getInputStream(fh).use { input ->
                 input.readBytes()
             }
@@ -382,9 +449,9 @@ class SevenZArchiveReader private constructor(
     override fun listImages(): List<ImageEntry> = images
 
     override fun readEntryBytes(entry: ImageEntry): ByteArray? {
-        probeCache.remove(entry.id)?.let { return it }
         val ze = entryMap[entry.id] ?: return null
         return synchronized(lock) {
+            probeCache.remove(entry.id)?.let { return it }
             sevenZFile.getInputStream(ze).use { input ->
                 input.readBytes()
             }
@@ -641,8 +708,8 @@ class RarArchiveReader(
     override fun listImages(): List<ImageEntry> = images
 
     override fun readEntryBytes(entry: ImageEntry): ByteArray? {
-        probeCache.remove(entry.id)?.let { return it }
         return synchronized(lock) {
+            probeCache.remove(entry.id)?.let { return it }
             if (!isMultiVolume) {
                 val fh = headerMap[entry.id] ?: return null
                 val archive = rarArchive ?: return null
@@ -689,82 +756,100 @@ class RarArchiveReader(
     }
 }
 
-class TarArchiveReader(
-    private val files: List<File>,
+class TarArchiveReader private constructor(
     override val archiveName: String,
-    private val isGzip: Boolean
+    source: Pair<SeekableByteChannel, List<Closeable>>,
+    gzipFile: File?
 ) : ArchiveReader {
+
+    constructor(files: List<File>, archiveName: String, isGzip: Boolean) : this(
+        archiveName,
+        ArchiveRepository.openConcatSeekableChannel(files),
+        if (isGzip) files.first() else null
+    )
 
     constructor(file: File, archiveName: String, isGzip: Boolean) : this(listOf(file), archiveName, isGzip)
 
+    internal constructor(stream: FileInputStream, archiveName: String) : this(
+        archiveName, stream.channel to listOf(stream), null
+    )
+
     private val lock = Any()
-    private val entryOffsets = LinkedHashMap<String, String>()
-    private val images: List<ImageEntry>
-    private val extractedCacheDir: File
+    private val closeables = listOf(source.first) + source.second
+    private val images = ArrayList<ImageEntry>()
+    private val indexedEntries = ArrayList<TarArchiveEntry>()
+    private var tarFile: TarFile? = null
+    private var extractedCacheDir: File? = null
 
     init {
-        require(files.isNotEmpty()) { "TAR 文件列表为空" }
-        extractedCacheDir = File(
-            files[0].parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "."),
-            "${files[0].nameWithoutExtension}_tar_cache_${System.currentTimeMillis()}"
-        ).apply {
-            mkdirs()
-        }
-        val list = ArrayList<ImageEntry>()
-        var index = 0
-        openTarStream().use { tis ->
-            while (true) {
-                val entry = tis.nextEntry ?: break
-                if (entry.isDirectory) continue
-                val path = entry.name ?: continue
-                if (!ImageFileFilter.isSupportedImage(path)) continue
-                val id = "${index}_$path"
-                val cacheFile = File(extractedCacheDir, "img_$index")
-                cacheFile.outputStream().use { out -> tis.copyTo(out) }
-                entryOffsets[id] = cacheFile.absolutePath
-                val (folder, name) = ImageFileFilter.splitPath(path)
-                val modTime = entry.modTime?.time ?: 0L
-                list.add(
-                    ImageEntry(
-                        id = id,
-                        displayPath = path,
-                        name = name,
-                        folder = folder,
-                        size = entry.size.coerceAtLeast(0L),
-                        lastModified = modTime,
-                        archiveIndex = index
-                    )
-                )
-                index++
+        try {
+            if (gzipFile == null) {
+                // TarFile seeks over page data and resolves GNU long names and PAX headers.
+                val tar = TarFile(source.first)
+                tarFile = tar
+                for (entry in tar.entries) {
+                    if (addImage(entry)) indexedEntries.add(entry)
+                }
+            } else {
+                // A gzip stream cannot seek to an uncompressed offset.
+                val dir = File(gzipFile.parentFile, "tar_cache_${UUID.randomUUID()}")
+                if (!dir.mkdir()) throw IOException("无法创建 TAR 缓存目录")
+                extractedCacheDir = dir
+                Channels.newInputStream(source.first).buffered().use { raw ->
+                    TarArchiveInputStream(GzipCompressorInputStream(raw)).use { tar ->
+                        while (true) {
+                            val entry = tar.nextEntry ?: break
+                            if (!addImage(entry)) continue
+                            File(dir, "img_${images.lastIndex}").outputStream().use { tar.copyTo(it) }
+                        }
+                    }
+                }
             }
+        } catch (e: Throwable) {
+            close()
+            throw e
         }
-        images = list
     }
 
-    private fun openTarStream(): TarArchiveInputStream {
-        val rawStream: InputStream = if (files.size == 1) {
-            BufferedInputStream(FileInputStream(files[0]))
-        } else {
-            val streams = files.map { FileInputStream(it) }
-            BufferedInputStream(SequenceInputStream(Collections.enumeration(streams)))
-        }
-        val stream = if (isGzip) GzipCompressorInputStream(rawStream) else rawStream
-        return TarArchiveInputStream(stream)
+    private fun addImage(entry: TarArchiveEntry): Boolean {
+        if (!entry.isFile || !ImageFileFilter.isSupportedImage(entry.name)) return false
+        val index = images.size
+        val (folder, name) = ImageFileFilter.splitPath(entry.name)
+        images.add(
+            ImageEntry(
+                id = "${index}_${entry.name}",
+                displayPath = entry.name,
+                name = name,
+                folder = folder,
+                size = entry.realSize,
+                lastModified = entry.modTime.time,
+                archiveIndex = index
+            )
+        )
+        return true
     }
 
     override fun listImages(): List<ImageEntry> = images
 
-    override fun readEntryBytes(entry: ImageEntry): ByteArray? {
-        val path = entryOffsets[entry.id] ?: return null
-        return synchronized(lock) {
-            val f = File(path)
-            if (f.exists()) f.readBytes() else null
+    override fun readEntryBytes(entry: ImageEntry): ByteArray? = synchronized(lock) {
+        val index = entry.archiveIndex
+        if (images.getOrNull(index)?.id != entry.id) return null
+        val tar = tarFile
+        if (tar != null) {
+            tar.getInputStream(indexedEntries[index]).use { it.readBytes() }
+        } else {
+            val file = File(extractedCacheDir ?: return null, "img_$index")
+            if (file.isFile) file.readBytes() else null
         }
     }
 
     override fun close() {
         synchronized(lock) {
-            runCatching { extractedCacheDir.deleteRecursively() }
+            runCatching { tarFile?.close() }
+            tarFile = null
+            closeables.forEach { runCatching { it.close() } }
+            runCatching { extractedCacheDir?.deleteRecursively() }
+            extractedCacheDir = null
         }
     }
 }

@@ -9,7 +9,13 @@ import com.fc.zippicviewer.archive.ArchiveReader
 import com.fc.zippicviewer.model.ImageEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -46,6 +52,7 @@ class ArchiveImageLoader(
         }
     }
 
+    private var preloadJob: Job? = null
     private val fullSemaphore = Semaphore(permits = 2)
     private val waterfallSemaphore = Semaphore(permits = 3)
     private val thumbSemaphore = Semaphore(permits = 3)
@@ -58,52 +65,47 @@ class ArchiveImageLoader(
 
     fun getCachedAspectRatio(entryId: String): Float? = aspectRatios[entryId]
 
-    suspend fun loadFull(entry: ImageEntry, maxWidth: Int, maxHeight: Int): Bitmap? {
-        fullCache.get(entry.id)?.let { return it }
-        return withContext(Dispatchers.IO) {
-            fullCache.get(entry.id)?.let { return@withContext it }
-            fullSemaphore.withPermit {
-                fullCache.get(entry.id)?.let { return@withPermit it }
-                val bytes = runCatching { reader.readEntryBytes(entry) }.getOrNull() ?: return@withPermit null
-                val bitmap = decodeSampledBitmap(bytes, maxWidth, maxHeight, preferredConfig = Bitmap.Config.ARGB_8888)
-                if (bitmap != null) {
-                    recordAspectRatio(entry.id, bitmap)
-                    fullCache.put(entry.id, bitmap)
-                }
-                bitmap
-            }
-        }
-    }
+    // A page can be requested simultaneously by ViewPager, preload and the strip.
+    private val entryLocks = Array(128) { Mutex() }
 
-    suspend fun loadWaterfall(entry: ImageEntry, reqWidth: Int, reqHeight: Int): Bitmap? {
-        waterfallCache.get(entry.id)?.let { return it }
-        return withContext(Dispatchers.IO) {
-            waterfallCache.get(entry.id)?.let { return@withContext it }
-            waterfallSemaphore.withPermit {
-                waterfallCache.get(entry.id)?.let { return@withPermit it }
-                val bytes = runCatching { reader.readEntryBytes(entry) }.getOrNull() ?: return@withPermit null
-                val bitmap = decodeSampledBitmap(bytes, reqWidth, reqHeight, preferredConfig = Bitmap.Config.RGB_565)
-                if (bitmap != null) {
-                    recordAspectRatio(entry.id, bitmap)
-                    waterfallCache.put(entry.id, bitmap)
-                }
-                bitmap
-            }
-        }
-    }
+    suspend fun loadFull(entry: ImageEntry, maxWidth: Int, maxHeight: Int): Bitmap? =
+        load(entry, maxWidth, maxHeight, fullCache, fullSemaphore, Bitmap.Config.ARGB_8888)
 
-    suspend fun loadThumbnail(entry: ImageEntry, reqWidth: Int, reqHeight: Int): Bitmap? {
-        thumbCache.get(entry.id)?.let { return it }
+    suspend fun loadWaterfall(entry: ImageEntry, reqWidth: Int, reqHeight: Int): Bitmap? =
+        load(entry, reqWidth, reqHeight, waterfallCache, waterfallSemaphore, Bitmap.Config.RGB_565)
+
+    suspend fun loadThumbnail(entry: ImageEntry, reqWidth: Int, reqHeight: Int): Bitmap? =
+        load(entry, reqWidth, reqHeight, thumbCache, thumbSemaphore, Bitmap.Config.RGB_565)
+
+    private suspend fun load(
+        entry: ImageEntry,
+        width: Int,
+        height: Int,
+        cache: LruCache<String, Bitmap>,
+        permits: Semaphore,
+        config: Bitmap.Config
+    ): Bitmap? {
+        cache.get(entry.id)?.let { return it }
         return withContext(Dispatchers.IO) {
-            thumbCache.get(entry.id)?.let { return@withContext it }
-            thumbSemaphore.withPermit {
-                thumbCache.get(entry.id)?.let { return@withPermit it }
-                val bytes = runCatching { reader.readEntryBytes(entry) }.getOrNull() ?: return@withPermit null
-                val bitmap = decodeSampledBitmap(bytes, reqWidth, reqHeight, preferredConfig = Bitmap.Config.RGB_565)
-                if (bitmap != null) {
-                    recordAspectRatio(entry.id, bitmap)
-                    thumbCache.put(entry.id, bitmap)
+            val entryLock = entryLocks[entry.id.hashCode() and (entryLocks.size - 1)]
+            withDecodeSlot(permits, entryLock) {
+                cache.get(entry.id)?.let { return@withDecodeSlot it }
+                currentCoroutineContext().ensureActive()
+                val source = if (cache === thumbCache) {
+                    fullCache.get(entry.id) ?: waterfallCache.get(entry.id)
+                } else null
+                val bitmap = if (source != null) {
+                    clampMaxDimension(source, max(width, height), recycleSource = false)
+                } else {
+                    val bytes = runCatching { reader.readEntryBytes(entry) }.getOrNull()
+                        ?: return@withDecodeSlot null
+                    currentCoroutineContext().ensureActive()
+                    decodeSampledBitmap(bytes, width, height, config) ?: return@withDecodeSlot null
                 }
+                currentCoroutineContext().ensureActive()
+                recordAspectRatio(entry.id, bitmap)
+                cache.put(entry.id, bitmap)
+                bitmap.prepareToDraw()
                 bitmap
             }
         }
@@ -122,19 +124,26 @@ class ArchiveImageLoader(
         maxWidth: Int,
         maxHeight: Int
     ) {
-        val targets = listOf(currentIndex + 1, currentIndex - 1, currentIndex + 2)
-            .filter { it in entries.indices }
-        for (idx in targets) {
-            val item = entries[idx]
-            if (fullCache.get(item.id) == null) {
-                scope.launch(Dispatchers.IO) {
-                    loadFull(item, maxWidth, maxHeight)
-                }
+        cancelPreload()
+        val current = entries.getOrNull(currentIndex) ?: return
+        preloadJob = scope.launch {
+            loadFull(current, maxWidth, maxHeight)
+            // Skip speculative work while the user is dragging the page slider.
+            delay(60)
+            for (offset in intArrayOf(1, -1, 2)) {
+                val item = entries.getOrNull(currentIndex + offset) ?: continue
+                loadFull(item, maxWidth, maxHeight)
             }
         }
     }
 
+    fun cancelPreload() {
+        preloadJob?.cancel()
+        preloadJob = null
+    }
+
     fun clear() {
+        cancelPreload()
         fullCache.evictAll()
         waterfallCache.evictAll()
         thumbCache.evictAll()
@@ -152,7 +161,8 @@ class ArchiveImageLoader(
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-            val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqWidth, reqHeight)
+            val limit = max(reqWidth, reqHeight).coerceIn(1, 3840)
+            val sampleSize = sampleForMaxDimension(bounds.outWidth, bounds.outHeight, limit)
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
                 inPreferredConfig = preferredConfig
@@ -160,20 +170,8 @@ class ArchiveImageLoader(
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
             val rotated = applyExifOrientation(bytes, decoded)
             // Guard against ultra-wide/tall textures exceeding GPU max texture size (4096px)
-            clampMaxDimension(rotated, max(reqWidth, reqHeight).coerceAtMost(3840))
+            clampMaxDimension(rotated, limit)
         }.getOrNull()
-    }
-
-    private fun calculateInSampleSize(rawW: Int, rawH: Int, reqW: Int, reqH: Int): Int {
-        var inSampleSize = 1
-        if (rawH > reqH || rawW > reqW) {
-            val halfH = rawH / 2
-            val halfW = rawW / 2
-            while ((halfH / inSampleSize) >= reqH && (halfW / inSampleSize) >= reqW) {
-                inSampleSize *= 2
-            }
-        }
-        return inSampleSize.coerceAtLeast(1)
     }
 
     private fun applyExifOrientation(bytes: ByteArray, bitmap: Bitmap): Bitmap {
@@ -209,16 +207,24 @@ class ArchiveImageLoader(
         return transformed
     }
 
-    private fun clampMaxDimension(bitmap: Bitmap, maxDim: Int): Bitmap {
+    private fun clampMaxDimension(bitmap: Bitmap, maxDim: Int, recycleSource: Boolean = true): Bitmap {
         val largest = max(bitmap.width, bitmap.height)
         if (largest <= maxDim || maxDim <= 0) return bitmap
         val ratio = maxDim.toFloat() / largest.toFloat()
         val newW = (bitmap.width * ratio).roundToInt().coerceAtLeast(1)
         val newH = (bitmap.height * ratio).roundToInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-        if (scaled !== bitmap) {
+        if (recycleSource && scaled !== bitmap) {
             bitmap.recycle()
         }
         return scaled
     }
 }
+
+// A thumbnail waiting for its own pool must leave the shared lock free for a visible page.
+internal suspend inline fun <T> withDecodeSlot(permits: Semaphore, entryLock: Mutex, decode: () -> T): T =
+    permits.withPermit { entryLock.withLock { decode() } }
+
+// Match the final long-edge clamp even for panoramas and very tall comic pages.
+internal fun sampleForMaxDimension(width: Int, height: Int, limit: Int): Int =
+    Integer.highestOneBit((max(width, height) / limit).coerceAtLeast(1))

@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.text.format.Formatter
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
@@ -18,7 +19,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.core.view.updatePadding
+import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.LinearSmoothScroller
@@ -123,6 +124,7 @@ class ViewerActivity : AppCompatActivity() {
     private var waterfallAdapter: WaterfallAdapter? = null
     private var thumbAdapter: ThumbnailAdapter? = null
     private var thumbLayoutManager: LinearLayoutManager? = null
+    private var pendingThumbnailScroll: Runnable? = null
 
     private var isMenuVisible: Boolean = true
     private var isUserSeeking: Boolean = false
@@ -165,6 +167,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingThumbnailScroll?.let { binding.rvThumbnails.removeCallbacks(it) }
         super.onDestroy()
         saveCurrentProgress()
         imageLoader?.clear()
@@ -181,15 +184,19 @@ class ViewerActivity : AppCompatActivity() {
         insetsController.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
-        val topBasePadding = binding.topMenu.paddingTop
-        val bottomBasePadding = binding.bottomMenu.paddingBottom
+        val margin = (10 * resources.displayMetrics.density).toInt()
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.viewerRoot) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             topSystemBarInset = bars.top
             bottomSystemBarInset = bars.bottom
-            binding.topMenu.updatePadding(top = topBasePadding + bars.top)
-            binding.bottomMenu.updatePadding(bottom = bottomBasePadding + bars.bottom)
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            binding.topMenu.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                setMargins(margin + safe.left, margin + safe.top, margin + safe.right, 0)
+            }
+            binding.bottomMenu.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                setMargins(margin + safe.left, 0, margin + safe.right, margin + safe.bottom)
+            }
             applyWaterfallPadding()
             insets
         }
@@ -235,7 +242,8 @@ class ViewerActivity : AppCompatActivity() {
         binding.viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 super.onPageSelected(position)
-                if (currentViewMode == ViewMode.SINGLE_PAGE && position in sortedEntries.indices) {
+                // Programmatic jumps update the controls and start loading the page themselves.
+                if (position != currentIndex && currentViewMode == ViewMode.SINGLE_PAGE && position in sortedEntries.indices) {
                     currentIndex = position
                     onCurrentPageUpdated(scrollThumbs = true)
                 }
@@ -356,6 +364,7 @@ class ViewerActivity : AppCompatActivity() {
         val passwordBook = if (explicitPassword == null) prefsStore.getPasswordBook() else emptyList()
         val triedSavedPassword = explicitPassword == null && savedPassword != null
 
+        val openingSort = currentSortType
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -366,8 +375,13 @@ class ViewerActivity : AppCompatActivity() {
                         savedPassword = savedPassword,
                         passwordBook = passwordBook
                     )
-                    val images = openRes.reader.listImages()
-                    openRes to images
+                    try {
+                        val sorted = ImageEntrySorter.sort(openRes.reader.listImages(), openingSort)
+                        Triple(openRes, sorted, SmartEpisodeDetector.detect(sorted, EpisodeRule.AUTO))
+                    } catch (e: Throwable) {
+                        openRes.reader.close()
+                        throw e
+                    }
                 }
             }
 
@@ -399,7 +413,7 @@ class ViewerActivity : AppCompatActivity() {
                         )
                     }
                 }
-            }.onSuccess { (openRes, images) ->
+            }.onSuccess { (openRes, sorted, episodes) ->
                 val reader = openRes.reader
                 if (rememberPassword && !explicitPassword.isNullOrEmpty()) {
                     prefsStore.savePassword(key, explicitPassword)
@@ -412,17 +426,17 @@ class ViewerActivity : AppCompatActivity() {
                     showHintToast(getString(R.string.password_auto_unlocked))
                 }
 
-                if (images.isEmpty()) {
+                if (sorted.isEmpty()) {
                     reader.close()
                     showError(getString(R.string.empty_archive), showSplitPicker = false)
                     return@onSuccess
                 }
 
                 archiveReader = reader
-                rawEntries = images
-                allSortedEntries = ImageEntrySorter.sort(rawEntries, currentSortType)
+                rawEntries = reader.listImages()
+                allSortedEntries = sorted
                 episodeRule = EpisodeRule.AUTO
-                episodeResult = SmartEpisodeDetector.detect(allSortedEntries, episodeRule)
+                episodeResult = episodes
                 activeEpisodeIndex = null
                 sortedEntries = allSortedEntries
 
@@ -722,19 +736,27 @@ class ViewerActivity : AppCompatActivity() {
                 maxWidth = maxDecodeW,
                 maxHeight = maxDecodeH
             )
+        } else {
+            imageLoader?.cancelPreload()
         }
     }
 
     private fun centerThumbnailAt(position: Int, smooth: Boolean) {
         val rv = binding.rvThumbnails
         val lm = thumbLayoutManager ?: return
-        rv.post {
+        pendingThumbnailScroll?.let { rv.removeCallbacks(it) }
+        // During a series of jumps, avoid binding an entire strip for every intermediate page.
+        val firstVisible = lm.findFirstVisibleItemPosition()
+        val distant = firstVisible >= 0 &&
+            (position < firstVisible - 1 || position > lm.findLastVisibleItemPosition() + 1)
+        val center = Runnable {
+            pendingThumbnailScroll = null
             val rvWidth = rv.width
             if (rvWidth <= 0) {
                 lm.scrollToPosition(position)
-                return@post
+                return@Runnable
             }
-            val itemWidthPx = (76 * resources.displayMetrics.density).toInt()
+            val itemWidthPx = (62 * resources.displayMetrics.density).toInt()
             val offset = (rvWidth - itemWidthPx) / 2
             val first = lm.findFirstVisibleItemPosition()
             val last = lm.findLastVisibleItemPosition()
@@ -757,6 +779,8 @@ class ViewerActivity : AppCompatActivity() {
                 lm.scrollToPositionWithOffset(position, offset)
             }
         }
+        pendingThumbnailScroll = center
+        rv.postDelayed(center, if (distant) 64L else 0L)
     }
 
     private fun jumpToPage(targetIndex: Int, smoothPager: Boolean) {

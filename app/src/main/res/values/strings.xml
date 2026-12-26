@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">压缩包看图</string>
-    <string name="home_subtitle">直接浏览压缩包内的图片，无需解压</string>
+    <string name="home_subtitle">选择文件开始浏览</string>
     <string name="open_archive">打开压缩包</string>
-    <string name="supported_formats">支持 ZIP / 7Z / RAR / TAR 及分卷 (.001 / .z01 / .part1.rar)</string>
+    <string name="supported_formats">ZIP · 7Z · RAR · TAR</string>
     <string name="open_split_volumes">多选合看 / 分卷</string>
-    <string name="open_split_volumes_desc">多包连看或勾选分卷</string>
+    <string name="open_split_volumes_desc">长按多选，支持连看和合并分卷</string>
     <string name="open_folder_scan">从文件夹打开</string>
     <string name="open_folder_scan_desc">自动合卷 / 批量合看</string>
     <string name="folder_dialog_title">选择压缩包（已自动合卷）</string>
@@ -49,8 +49,8 @@
     <string name="episode_rule_filename">文件名</string>
     <string name="episode_rule_date">日期</string>
     <string name="recent_archives">历史记录</string>
-    <string name="recent_empty">暂无历史记录\n点击上方按钮选择压缩包开始浏览</string>
-    <string name="private_recent_empty">加密空间暂无记录\n在此直接打开压缩包，或点击右上角“导入”从历史记录移入</string>
+    <string name="recent_empty">暂无历史记录\n打开过的压缩包和阅读进度会显示在这里</string>
+    <string name="private_recent_empty">加密空间暂无记录\n在此直接打开压缩包，或点击“导入”从历史记录移入</string>
     <string name="space_normal">历史记录</string>
     <string name="space_private">加密空间</string>
     <string name="private_banner_unlocked">加密空间已解锁 · 退出应用或切后台超 20 秒自动锁定</string>
@@ -84,7 +84,7 @@
     <string name="moved_to_private_toast">已移入加密空间</string>
     <string name="moved_to_normal_toast">已移出至历史记录</string>
     <string name="clear_recent">清空</string>
-    <string name="tips_title">快捷操作</string>
+    <string name="tips_title">使用帮助</string>
     <string name="tips_content">• 支持单选、一次多选多个压缩包合并连看（如 01/02、第一章/第二章）及分卷/加密包\n• 音量下键：下一页 / 向下翻屏，音量上键：上一页 / 向上翻屏\n• 轻触屏幕中央：隐藏 / 显示菜单栏；顶部可切双列/竖向瀑布流\n• 底部缩略图条左右滑动快览；顶部支持分集目录（可追加压缩包）与名称/时间排序</string>
 
     <string name="view_mode_title">浏览模式</string>

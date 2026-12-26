@@ -35,6 +35,11 @@ class EncryptedArchiveTest {
             zf.addStream(ByteArrayInputStream(img2), aesParams("sub/02.png"))
         }
 
+        // A seekable stream must still hand encrypted entries back to zip4j.
+        val stream = zipFile.inputStream()
+        assertEquals(null, ArchiveRepository.tryOpenDirect(stream, zipFile.name, null))
+        assertFalse(stream.channel.isOpen)
+
         // 1. No password -> prompts password
         try {
             ArchiveRepository.openLocalFiles(

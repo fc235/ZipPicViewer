@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -92,11 +92,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupInsets() {
+        val side = binding.contentContainer.paddingLeft
         val baseTop = binding.contentContainer.paddingTop
         val baseBottom = binding.contentContainer.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(binding.contentContainer) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             view.updatePadding(
+                left = side + bars.left,
+                right = side + bars.right,
                 top = baseTop + bars.top,
                 bottom = baseBottom + bars.bottom
             )
@@ -127,10 +130,12 @@ class MainActivity : AppCompatActivity() {
             openMultipleLauncher.launch(arrayOf("*/*"))
         }
 
-        binding.cardOpenSplit.setOnClickListener {
-            Toast.makeText(this, "长按可多选多个压缩包合并连看，或勾选同一组分卷", Toast.LENGTH_SHORT).show()
-            PrivateSpaceSession.isPickingSystemFiles = true
-            openMultipleLauncher.launch(arrayOf("*/*"))
+        binding.btnHelp.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.tips_title)
+                .setMessage(R.string.tips_content)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
         }
 
         binding.cardOpenFolder.setOnClickListener {

@@ -106,6 +106,7 @@ class ThumbnailAdapter(
             binding.thumbBorder.setBackgroundResource(
                 if (isSelected) R.drawable.bg_thumb_selected else R.drawable.bg_thumb_normal
             )
+            binding.tvThumbIndex.visibility = if (isSelected) android.view.View.VISIBLE else android.view.View.GONE
             val targetScale = if (isSelected) 1.06f else 0.96f
             val targetAlpha = if (isSelected) 1.0f else 0.72f
             binding.thumbContainer.animate()

@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_primary">#0E1117</color>
-    <color name="bg_surface">#171C26</color>
-    <color name="bg_surface_elevated">#222A38</color>
+    <color name="bg_primary">#101012</color>
+    <color name="bg_surface">#1D1D20</color>
+    <color name="bg_surface_elevated">#2D2D31</color>
     <color name="bg_viewer">#000000</color>
     <color name="menu_scrim">#E610141C</color>
-    <color name="accent_primary">#5B9BFF</color>
-    <color name="accent_primary_dark">#3B7CEB</color>
-    <color name="accent_soft">#265B9BFF</color>
+    <color name="accent_primary">#56A7FF</color>
+    <color name="accent_primary_dark">#0A74E8</color>
+    <color name="accent_soft">#2656A7FF</color>
     <color name="private_accent">#A78BFA</color>
     <color name="private_soft">#26A78BFA</color>
-    <color name="text_primary">#F3F6FA</color>
-    <color name="text_secondary">#9AA5B8</color>
-    <color name="text_muted">#667285</color>
-    <color name="divider">#252D3D</color>
-    <color name="thumb_border_selected">#5B9BFF</color>
+    <color name="text_primary">#F8F8FA</color>
+    <color name="text_secondary">#B8B8C1</color>
+    <color name="text_muted">#9898A3</color>
+    <color name="divider">#37373C</color>
+    <color name="thumb_border_selected">#56A7FF</color>
     <color name="thumb_border_normal">#33FFFFFF</color>
-    <color name="thumb_placeholder">#1D2330</color>
+    <color name="thumb_placeholder">#242429</color>
     <color name="ic_launcher_bg">#162033</color>
 </resources>

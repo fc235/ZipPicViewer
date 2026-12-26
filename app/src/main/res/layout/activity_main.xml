@@ -11,11 +11,11 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
-        android:paddingHorizontal="20dp"
-        android:paddingTop="24dp"
-        android:paddingBottom="16dp">
+        android:paddingStart="18dp"
+        android:paddingEnd="18dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="12dp">
 
-        <!-- Header -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -23,224 +23,121 @@
             android:orientation="horizontal">
 
             <ImageView
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:contentDescription="@string/app_name"
-                android:src="@mipmap/ic_launcher" />
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:src="@drawable/ic_album"
+                android:contentDescription="@null" />
 
-            <LinearLayout
+            <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="14dp"
                 android:layout_weight="1"
-                android:orientation="vertical">
+                android:layout_marginStart="10dp"
+                android:text="@string/app_name"
+                android:textColor="@color/text_primary"
+                android:textSize="22sp"
+                android:textStyle="bold" />
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/app_name"
-                    android:textColor="@color/text_primary"
-                    android:textSize="22sp"
-                    android:textStyle="bold" />
+            <ImageButton
+                android:id="@+id/btnHelp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/tips_title"
+                android:src="@drawable/ic_help" />
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:text="@string/home_subtitle"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
-            </LinearLayout>
-
-            <com.google.android.material.button.MaterialButton
+            <TextView
                 android:id="@+id/btnPasswordBook"
-                style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="12dp"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:paddingStart="15dp"
+                android:paddingEnd="15dp"
+                android:gravity="center"
+                android:background="@drawable/bg_glass"
+                android:focusable="true"
                 android:text="@string/password_book_title"
-                android:textSize="12sp" />
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- Primary Open Archive Card -->
         <com.google.android.material.card.MaterialCardView
-            android:id="@+id/cardOpenArchive"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
-            android:clickable="true"
-            android:focusable="true"
-            app:cardBackgroundColor="@color/accent_primary"
-            app:cardCornerRadius="18dp"
+            app:cardBackgroundColor="#192349"
+            app:cardCornerRadius="26dp"
             app:cardElevation="0dp"
-            app:rippleColor="#33FFFFFF">
+            app:strokeWidth="0dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="20dp"
-                android:paddingVertical="16dp">
-
-                <ImageView
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
-                    android:contentDescription="@string/open_archive"
-                    android:src="@drawable/ic_folder_zip"
-                    app:tint="#071326" />
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="14dp"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/open_archive"
-                        android:textColor="#071326"
-                        android:textSize="17sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="@string/supported_formats"
-                        android:textColor="#CC071326"
-                        android:textSize="12sp" />
-                </LinearLayout>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- Split Archive Quick Actions Row -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:orientation="horizontal">
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/cardOpenSplit"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:clickable="true"
-                android:focusable="true"
-                app:cardBackgroundColor="@color/bg_surface_elevated"
-                app:cardCornerRadius="14dp"
-                app:cardElevation="0dp"
-                app:rippleColor="@color/accent_soft"
-                app:strokeColor="@color/divider"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="12dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/open_split_volumes"
-                        android:textColor="@color/text_primary"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="@string/open_split_volumes_desc"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/cardOpenFolder"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:clickable="true"
-                android:focusable="true"
-                app:cardBackgroundColor="@color/bg_surface_elevated"
-                app:cardCornerRadius="14dp"
-                app:cardElevation="0dp"
-                app:rippleColor="@color/accent_soft"
-                app:strokeColor="@color/divider"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="12dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/open_folder_scan"
-                        android:textColor="@color/accent_primary"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="@string/open_folder_scan_desc"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-        </LinearLayout>
-
-        <!-- Quick Tips Card -->
-        <com.google.android.material.card.MaterialCardView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            app:cardBackgroundColor="@color/bg_surface"
-            app:cardCornerRadius="14dp"
-            app:cardElevation="0dp"
-            app:strokeColor="@color/divider"
-            app:strokeWidth="1dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:minHeight="196dp"
                 android:orientation="vertical"
-                android:paddingHorizontal="16dp"
-                android:paddingVertical="12dp">
+                android:padding="16dp">
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/tips_title"
-                    android:textColor="@color/accent_primary"
-                    android:textSize="13sp"
+                    android:layout_marginTop="6dp"
+                    android:layout_marginStart="4dp"
+                    android:text="@string/supported_formats"
+                    android:textColor="@android:color/white"
+                    android:textSize="18sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:lineSpacingExtra="4dp"
-                    android:text="@string/tips_content"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
+                    android:layout_marginStart="4dp"
+                    android:layout_marginTop="5dp"
+                    android:shadowColor="#C0000000"
+                    android:shadowRadius="5"
+                    android:text="@string/open_split_volumes_desc"
+                    android:textColor="#ECF0FF"
+                    android:textSize="13sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/cardOpenArchive"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="50dp"
+                        android:padding="8dp"
+                        android:gravity="center"
+                        android:background="@drawable/bg_glass_primary"
+                        android:focusable="true"
+                        android:text="@string/open_archive"
+                        android:textColor="#162850"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/cardOpenFolder"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginStart="10dp"
+                        android:minHeight="50dp"
+                        android:padding="8dp"
+                        android:gravity="center"
+                        android:background="@drawable/bg_glass"
+                        android:focusable="true"
+                        android:shadowColor="#B0000000"
+                        android:shadowRadius="4"
+                        android:text="@string/open_folder_scan"
+                        android:textColor="@android:color/white"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -262,7 +159,8 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingVertical="6dp"
-                android:paddingEnd="18dp">
+                android:paddingEnd="6dp"
+                android:minHeight="48dp">
 
                 <ImageView
                     android:id="@+id/ivPrivateModeBadge"
@@ -280,7 +178,7 @@
                     android:layout_height="wrap_content"
                     android:text="@string/recent_archives"
                     android:textColor="@color/text_primary"
-                    android:textSize="15sp"
+                    android:textSize="20sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -294,7 +192,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:paddingHorizontal="7dp"
+                android:minHeight="48dp"
+                android:minWidth="44dp"
+                android:gravity="center"
+                android:paddingHorizontal="4dp"
                 android:paddingVertical="4dp"
                 android:text="@string/private_import"
                 android:textColor="@color/private_accent"
@@ -306,7 +207,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:paddingHorizontal="7dp"
+                android:minHeight="48dp"
+                android:minWidth="44dp"
+                android:gravity="center"
+                android:paddingHorizontal="4dp"
                 android:paddingVertical="4dp"
                 android:text="@string/private_settings"
                 android:textColor="@color/private_accent"
@@ -318,7 +222,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:paddingHorizontal="7dp"
+                android:minHeight="48dp"
+                android:minWidth="44dp"
+                android:gravity="center"
+                android:paddingHorizontal="4dp"
                 android:paddingVertical="4dp"
                 android:text="@string/private_lock_now"
                 android:textColor="@color/private_accent"
@@ -331,10 +238,13 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:paddingHorizontal="7dp"
+                android:minHeight="48dp"
+                android:minWidth="44dp"
+                android:gravity="center"
+                android:paddingHorizontal="4dp"
                 android:paddingVertical="4dp"
                 android:text="@string/clear_recent"
-                android:textColor="@color/text_secondary"
+                android:textColor="@color/accent_primary"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -384,9 +294,13 @@
             <TextView
                 android:id="@+id/tvRecentEmpty"
                 android:layout_width="match_parent"
-                android:layout_height="match_parent"
+                android:layout_height="wrap_content"
                 android:gravity="center"
                 android:lineSpacingExtra="6dp"
+                android:minHeight="180dp"
+                android:drawableTop="@drawable/ic_recent"
+                android:drawablePadding="14dp"
+                android:paddingTop="46dp"
                 android:text="@string/recent_empty"
                 android:textColor="@color/text_muted"
                 android:textSize="14sp"

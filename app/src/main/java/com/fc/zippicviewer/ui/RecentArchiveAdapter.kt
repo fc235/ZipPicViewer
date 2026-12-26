@@ -1,5 +1,7 @@
 package com.fc.zippicviewer.ui
 
+import android.content.res.ColorStateList
+import android.view.View
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
@@ -17,7 +19,7 @@ class RecentArchiveAdapter(
 ) : RecyclerView.Adapter<RecentArchiveAdapter.Holder>() {
 
     private val items = ArrayList<RecentArchive>()
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    private val dateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     private var isPrivateSpaceMode: Boolean = false
 
     fun submitList(newItems: List<RecentArchive>, isPrivateSpace: Boolean = false) {
@@ -45,7 +47,13 @@ class RecentArchiveAdapter(
             ctx,
             if (isPrivateSpaceMode) R.color.private_accent else R.color.accent_primary
         )
-        holder.binding.iconBadgeContainer.setBackgroundColor(badgeBg)
+        holder.binding.iconBadgeContainer.backgroundTintList = ColorStateList.valueOf(badgeBg)
+        holder.binding.readingProgress.apply {
+            visibility = if (item.imageCount > 0) View.VISIBLE else View.GONE
+            max = item.imageCount.coerceAtLeast(1)
+            progress = (item.lastPage + 1).coerceIn(1, max)
+            progressTintList = ColorStateList.valueOf(iconTint)
+        }
         holder.binding.ivArchiveIcon.setColorFilter(iconTint)
 
         holder.binding.tvArchiveName.text = item.displayName
@@ -55,12 +63,12 @@ class RecentArchiveAdapter(
             item.displayName.contains("个压缩包")
         val volumePrefix = if (item.isSplitArchive && !alreadyTagged) "多文件 (${item.volumeCount}) · " else ""
         val progressText = if (item.imageCount > 0) {
-            "${volumePrefix}共 ${item.imageCount} 张 · 上次看到第 ${(item.lastPage + 1).coerceIn(1, item.imageCount)} 页"
+            "${volumePrefix}${(item.lastPage + 1).coerceIn(1, item.imageCount)} / ${item.imageCount} 张"
         } else {
             "${volumePrefix}点击浏览"
         }
         holder.binding.tvArchiveMeta.text = if (timeText.isNotEmpty()) {
-            "$progressText  |  $timeText"
+            "$progressText  ·  $timeText"
         } else {
             progressText
         }

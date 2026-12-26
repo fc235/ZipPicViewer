@@ -2,13 +2,17 @@ package com.fc.zippicviewer.archive
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import org.apache.commons.compress.archivers.zip.ZipSplitReadOnlySeekableByteChannel
 import org.apache.commons.compress.utils.MultiReadOnlySeekableByteChannel
+import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.io.SequenceInputStream
 import java.nio.channels.SeekableByteChannel
 import java.security.MessageDigest
 
@@ -108,12 +112,32 @@ object ArchiveRepository {
             throw IncompleteSplitArchiveException(e.message ?: "分卷文件不完整，请将所有分卷一并选中")
         }
 
-        val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+        val cacheDir = File(context.cacheDir, CACHE_DIR_NAME)
         val uriToLocal = LinkedHashMap<Uri, File>()
+        // Most local document providers expose a seekable file. Keep the descriptor
+        // alive with the reader instead of copying the entire archive before page one.
+        if (uris.size == 1 && uris[0].scheme == "content" && plan.groups.single().kind == SplitKind.SINGLE) {
+            val password = explicitPassword ?: savedPassword?.takeIf { it.isNotEmpty() }
+            val stream = runCatching {
+                context.contentResolver.openFileDescriptor(uris[0], "r")?.let {
+                    ParcelFileDescriptor.AutoCloseInputStream(it)
+                }
+            }.getOrNull()
+            if (stream != null) {
+                val direct = tryOpenDirect(stream, plan.displayName, password) { pipe ->
+                    // A provider may only allow opening its pipe once.
+                    uriToLocal[uris[0]] = ensureLocalFile(context, cacheDir, uris[0], plan.displayName, pipe)
+                }
+                direct?.let {
+                    return OpenArchiveResult(it, password, matchedFromPasswordBook = false)
+                }
+            }
+        }
+
         for (group in plan.groups) {
             group.orderedItems.forEachIndexed { idx, uri ->
                 val name = group.orderedNames[idx]
-                uriToLocal[uri] = ensureLocalFile(context, cacheDir, uri, name)
+                uriToLocal.getOrPut(uri) { ensureLocalFile(context, cacheDir, uri, name) }
             }
         }
         pruneOldCaches(cacheDir, keepFiles = uriToLocal.values.toSet())
@@ -125,6 +149,65 @@ object ArchiveRepository {
             savedPassword = savedPassword,
             passwordBook = passwordBook
         )
+    }
+
+    internal fun tryOpenDirect(
+        stream: InputStream,
+        name: String,
+        password: String?,
+        onNonSeekable: (InputStream) -> Unit = {}
+    ): ArchiveReader? {
+        // Check both size and seek before reading any bytes from a one-shot provider.
+        if (stream !is FileInputStream || !canSeek(stream)) {
+            stream.use(onNonSeekable)
+            return null
+        }
+        val channel = stream.channel
+        var transferred = false
+        try {
+            val magic = ByteArray(6)
+            val count = runCatching { stream.read(magic) }.getOrNull() ?: return null
+            if (count <= 0) return null
+            // Some pipes report a size and accept position(0) but never advance
+            // the file position. Preserve the probe for a one-shot provider.
+            val rewound = runCatching {
+                channel.position() == count.toLong() && channel.position(0).position() == 0L
+            }.getOrDefault(false)
+            if (!rewound) {
+                onNonSeekable(SequenceInputStream(ByteArrayInputStream(magic, 0, count), stream))
+                return null
+            }
+            if (count < 4) return null
+            val reader = try {
+                when {
+                    isZipSplitMagic(magic) || isGzipMagic(magic) || isRarMagic(magic) -> return null
+                    isZipMagic(magic) -> {
+                        val zip = ZipArchiveReader(channel, name, listOf(stream))
+                        if (zip.hasEncryptedImages) {
+                            zip.close()
+                            return null
+                        }
+                        zip
+                    }
+                    isSevenZMagic(magic) -> SevenZArchiveReader.open(channel, name, password, listOf(stream))
+                    name.endsWith(".tar", ignoreCase = true) -> TarArchiveReader(stream, name)
+                    else -> return null
+                }
+            } catch (_: Exception) {
+                return null
+            }
+            transferred = true
+            return reader
+        } finally {
+            if (!transferred) runCatching { stream.close() }
+        }
+    }
+
+    private fun canSeek(stream: FileInputStream): Boolean = try {
+        val channel = stream.channel
+        channel.size() > 0L && channel.position(0).position() == 0L
+    } catch (_: Exception) {
+        false
     }
 
     private fun <T> openPreparedPlanAuto(
@@ -564,7 +647,8 @@ object ArchiveRepository {
     /**
      * API 24-safe: builds SeekableByteChannels via RandomAccessFile.channel instead of java.nio.file.Files.
      */
-    private fun openConcatSeekableChannel(files: List<File>): Pair<SeekableByteChannel, List<Closeable>> {
+    internal fun openConcatSeekableChannel(files: List<File>): Pair<SeekableByteChannel, List<Closeable>> {
+        require(files.isNotEmpty()) { "压缩包文件列表为空" }
         val rafs = ArrayList<RandomAccessFile>(files.size)
         val channels = ArrayList<SeekableByteChannel>(files.size)
         try {
@@ -630,7 +714,13 @@ object ArchiveRepository {
         return matched?.items ?: listOf(singleFile)
     }
 
-    private fun ensureLocalFile(context: Context, cacheDir: File, uri: Uri, displayName: String): File {
+    private fun ensureLocalFile(
+        context: Context,
+        cacheDir: File,
+        uri: Uri,
+        displayName: String,
+        pipe: InputStream? = null
+    ): File {
         if (uri.scheme == "file" && uri.path != null) {
             val direct = File(uri.path!!)
             if (direct.exists() && direct.canRead()) {
@@ -649,16 +739,19 @@ object ArchiveRepository {
             return targetFile
         }
 
-        val tmpFile = File(cacheDir, "${hashKey.take(24)}.tmp")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            tmpFile.outputStream().use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        } ?: throw IllegalStateException("无法读取文件“$displayName”，可能权限已失效或文件已被移除")
+        if (pipe != null) return cacheArchive(pipe, targetFile)
+        return context.contentResolver.openInputStream(uri)?.use { cacheArchive(it, targetFile) }
+            ?: throw IllegalStateException("无法读取文件“$displayName”，可能权限已失效或文件已被移除")
+    }
 
-        if (targetFile.exists()) targetFile.delete()
-        if (!tmpFile.renameTo(targetFile)) {
-            tmpFile.copyTo(targetFile, overwrite = true)
+    internal fun cacheArchive(input: InputStream, targetFile: File): File {
+        val cacheDir = targetFile.parentFile
+        cacheDir?.mkdirs()
+        val tmpFile = File.createTempFile("archive_", ".tmp", cacheDir)
+        try {
+            tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+            if (!tmpFile.renameTo(targetFile)) tmpFile.copyTo(targetFile, overwrite = true)
+        } finally {
             tmpFile.delete()
         }
         return targetFile
@@ -681,7 +774,7 @@ object ArchiveRepository {
         val keepPaths = keepFiles.map { it.absolutePath }.toSet()
         val extraKeep = (MIN_CACHED_FILES - keepPaths.size).coerceAtLeast(2)
         val others = cacheDir.listFiles()
-            ?.filter { it.isFile && it.absolutePath !in keepPaths }
+            ?.filter { it.isFile && !it.name.startsWith("archive_") && it.absolutePath !in keepPaths }
             ?.sortedByDescending { it.lastModified() }
             ?: return
         others.drop(extraKeep).forEach { runCatching { it.delete() } }

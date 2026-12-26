@@ -27,16 +27,16 @@ use crate::storage::{
 };
 
 // Palette matching our Android & Desktop dark theme
-const BG_PRIMARY: Color32 = Color32::from_rgb(14, 17, 23);
-const BG_SURFACE: Color32 = Color32::from_rgb(23, 28, 38);
-const BG_SURFACE_ELEV: Color32 = Color32::from_rgb(30, 37, 51);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(91, 155, 255);
+const BG_PRIMARY: Color32 = Color32::from_rgb(16, 16, 18);
+const BG_SURFACE: Color32 = Color32::from_rgb(29, 29, 32);
+const BG_SURFACE_ELEV: Color32 = Color32::from_rgb(45, 45, 49);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(86, 167, 255);
 const ACCENT_PRIVATE: Color32 = Color32::from_rgb(167, 139, 250);
 const PRIVATE_BG: Color32 = Color32::from_rgb(34, 27, 58);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 246, 250);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 165, 184);
-const TEXT_MUTED: Color32 = Color32::from_rgb(102, 114, 133);
-const DIVIDER: Color32 = Color32::from_rgb(38, 48, 66);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 248, 250);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(184, 184, 193);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 148, 159);
+const DIVIDER: Color32 = Color32::from_rgb(55, 55, 60);
 const ERROR_RED: Color32 = Color32::from_rgb(248, 113, 113);
 
 #[derive(PartialEq, Eq)]
@@ -99,8 +99,14 @@ struct ImportPrivateModal {
     checked: Vec<bool>,
 }
 
+struct PreparedArchive {
+    opened: OpenArchiveResult,
+    sorted: Arc<[ImageEntry]>,
+    episodes: EpisodeDetectionResult,
+}
+
 struct PendingOpen {
-    rx: Receiver<Result<OpenArchiveResult, ArchiveError>>,
+    rx: Receiver<Result<PreparedArchive, ArchiveError>>,
     tried_saved_pwd: bool,
     explicit_pwd: Option<String>,
     remember_pwd: bool,
@@ -139,9 +145,8 @@ pub struct ZipPicViewerApp {
     pending_open: Option<PendingOpen>,
     viewer_error: Option<(String, bool, bool)>, // (msg, show_pwd_btn, show_split_btn)
 
-    raw_entries: Vec<ImageEntry>,
-    all_sorted: Vec<ImageEntry>,
-    sorted_entries: Vec<ImageEntry>,
+    all_sorted: Arc<[ImageEntry]>,
+    sorted_entries: Arc<[ImageEntry]>,
     current_index: usize,
     sort_type: SortType,
     view_mode: ViewMode,
@@ -213,9 +218,8 @@ impl ZipPicViewerApp {
             image_cache: None,
             pending_open: None,
             viewer_error: None,
-            raw_entries: Vec::new(),
-            all_sorted: Vec::new(),
-            sorted_entries: Vec::new(),
+            all_sorted: Arc::default(),
+            sorted_entries: Arc::default(),
             current_index: 0,
             sort_type,
             view_mode,
@@ -264,11 +268,13 @@ impl ZipPicViewerApp {
     fn close_archive(&mut self) {
         self.save_current_progress();
         self.pending_open = None;
+        if let Some(reader) = self.reader.take() {
+            reader.cancel_pending_reads();
+        }
         self.image_cache = None;
-        self.reader = None;
-        self.raw_entries.clear();
-        self.all_sorted.clear();
-        self.sorted_entries.clear();
+        self.all_sorted = Arc::default();
+        self.sorted_entries = Arc::default();
+        self.episode_result.groups.clear();
         self.active_episode_idx = None;
         self.viewer_error = None;
         self.episodes_modal_open = false;
@@ -324,6 +330,8 @@ impl ZipPicViewerApp {
         let tried_saved_pwd = explicit_password.is_none() && saved_pwd.is_some();
 
         let (tx, rx) = unbounded();
+        self.sort_type = self.prefs.sort_type();
+        let sort = self.sort_type;
         let exp_clone = explicit_password.clone();
         let ctx_clone = ctx.clone();
 
@@ -334,7 +342,11 @@ impl ZipPicViewerApp {
                 saved_pwd.as_deref(),
                 &password_book,
                 true,
-            );
+            ).map(|opened| {
+                let sorted: Arc<[ImageEntry]> = sort_image_entries(opened.reader.list_images(), sort).into();
+                let episodes = detect_episodes(&sorted, EpisodeRule::Auto);
+                PreparedArchive { opened, sorted, episodes }
+            });
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -402,12 +414,13 @@ impl ZipPicViewerApp {
     fn on_archive_opened(
         &mut self,
         ctx: &Context,
-        open_res: OpenArchiveResult,
+        prepared: PreparedArchive,
         explicit_pwd: Option<String>,
         remember_pwd: bool,
         save_to_book: bool,
         anchor_name: Option<String>,
     ) {
+        let PreparedArchive { opened: open_res, sorted, episodes } = prepared;
         self.paths = open_res.ordered_paths;
         self.archive_key = build_archive_key(&self.paths);
         self.is_private_archive =
@@ -430,8 +443,7 @@ impl ZipPicViewerApp {
             self.show_toast("已通过密码本自动解锁");
         }
 
-        let images = open_res.reader.list_images().to_vec();
-        if images.is_empty() {
+        if sorted.is_empty() {
             self.viewer_error = Some(("该压缩包中未找到支持的图片文件".to_string(), false, false));
             return;
         }
@@ -441,12 +453,10 @@ impl ZipPicViewerApp {
         self.image_cache = Some(AsyncImageCache::new(Arc::clone(&reader_arc), ctx.clone()));
         self.reader = Some(reader_arc);
 
-        self.raw_entries = images;
-        self.sort_type = self.prefs.sort_type();
         self.view_mode = self.prefs.view_mode();
-        self.all_sorted = sort_image_entries(&self.raw_entries, self.sort_type);
+        self.all_sorted = sorted;
         self.episode_rule = EpisodeRule::Auto;
-        self.episode_result = detect_episodes(&self.all_sorted, self.episode_rule);
+        self.episode_result = episodes;
         self.active_episode_idx = None;
         self.sorted_entries = self.all_sorted.clone();
 
@@ -480,9 +490,6 @@ impl ZipPicViewerApp {
         self.pan = Vec2::ZERO;
         self.thumb_center_requested = true;
         self.wf_scroll_target = None;
-        if let Some(cache) = &mut self.image_cache {
-            cache.preload_adjacent(&self.sorted_entries, self.current_index);
-        }
     }
 
     fn on_archive_open_failed(&mut self, err: ArchiveError, tried_saved_pwd: bool) {
@@ -538,9 +545,6 @@ impl ZipPicViewerApp {
         if self.view_mode != ViewMode::SinglePage {
             self.wf_scroll_target = Some(clamped as f32);
         }
-        if let Some(cache) = &mut self.image_cache {
-            cache.preload_adjacent(&self.sorted_entries, self.current_index);
-        }
     }
 
     fn step_page(&mut self, delta: isize) {
@@ -574,7 +578,8 @@ impl ZipPicViewerApp {
     }
 
     fn apply_sort(&mut self, new_sort: SortType) {
-        if new_sort == self.sort_type || self.raw_entries.is_empty() {
+        let Some(reader) = self.reader.as_ref() else { return };
+        if new_sort == self.sort_type || self.all_sorted.is_empty() {
             return;
         }
         let cur_id = self
@@ -583,13 +588,13 @@ impl ZipPicViewerApp {
             .map(|e| e.id.clone());
         self.sort_type = new_sort;
         self.prefs.set_sort_type(new_sort);
-        self.all_sorted = sort_image_entries(&self.raw_entries, self.sort_type);
+        self.all_sorted = sort_image_entries(reader.list_images(), self.sort_type).into();
         self.episode_result = detect_episodes(&self.all_sorted, self.episode_rule);
 
         if let (Some(_), Some(ref cid)) = (self.active_episode_idx, &cur_id) {
             if let Some(ep_i) = self.find_episode_idx(cid) {
                 self.active_episode_idx = Some(ep_i);
-                self.sorted_entries = self.episode_result.groups[ep_i].entries.clone();
+                self.sorted_entries = self.episode_result.groups[ep_i].entries.clone().into();
             } else {
                 self.active_episode_idx = None;
                 self.sorted_entries = self.all_sorted.clone();
@@ -640,7 +645,7 @@ impl ZipPicViewerApp {
         let title = grp.title.clone();
         let count = grp.count();
         self.active_episode_idx = Some(ep_idx);
-        self.sorted_entries = grp.entries.clone();
+        self.sorted_entries = grp.entries.clone().into();
         self.current_index = if start_at_end {
             self.sorted_entries.len().saturating_sub(1)
         } else {
@@ -986,126 +991,86 @@ impl ZipPicViewerApp {
     // ---- UI Rendering: Home Screen ----
 
     fn ui_home(&mut self, ctx: &Context) {
+        let inset = ((ctx.screen_rect().width() - 1056.0) * 0.5).max(32.0);
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_PRIMARY).inner_margin(Margin::symmetric(32.0, 24.0)))
+            .frame(Frame::none().fill(BG_PRIMARY).inner_margin(Margin::symmetric(inset, 26.0)))
             .show(ctx, |ui| {
-                // Header
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("压缩包看图")
-                                .size(24.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("直接浏览压缩包内的图片，无需解压 · 支持拖拽文件或文件夹到窗口打开")
-                                .size(13.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-
+                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    draw_album(ui.painter(), logo, Color32::from_rgb(10, 122, 245), Color32::WHITE);
+                    ui.add_space(3.0);
+                    ui.label(RichText::new("压缩包看图").size(25.0).strong().color(TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let book_cnt = self.prefs.get_password_book().len();
-                        let book_label = if book_cnt > 0 {
-                            format!("密码本 ({book_cnt})")
-                        } else {
-                            "密码本".to_string()
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(book_label).size(13.0).color(ACCENT_BLUE),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(91, 155, 255, 28))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 155, 255, 90)))
-                        .rounding(Rounding::same(10.0))
-                        .min_size(Vec2::new(92.0, 34.0));
-                        if ui.add(btn).clicked() {
+                        let count = self.prefs.get_password_book().len();
+                        let label = if count == 0 { "密码本".into() } else { format!("密码本  {count}") };
+                        if ui.add(egui::Button::new(RichText::new(label).size(14.0).color(TEXT_PRIMARY))
+                            .fill(BG_SURFACE_ELEV).stroke(Stroke::NONE).rounding(18.0)
+                            .min_size(Vec2::new(88.0, 36.0))).clicked() {
                             self.pwd_book_modal.open = true;
                             self.pwd_book_modal.notice.clear();
                         }
+                        ui.menu_button(RichText::new("使用帮助").color(TEXT_SECONDARY).size(14.0), |ui| {
+                            ui.set_min_width(260.0);
+                            ui.spacing_mut().item_spacing.y = 9.0;
+                            for (name, shortcut) in [
+                                ("翻页", "方向键 / 滚轮 / 音量键"),
+                                ("缩放", "Ctrl + 滚轮 / 双击"),
+                                ("显示或隐藏菜单", "单击图片"),
+                                ("全屏", "F11"),
+                                ("管理历史记录", "右键点击记录"),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(name);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(shortcut).color(TEXT_SECONDARY));
+                                    });
+                                });
+                            }
+                            ui.separator();
+                            ui.label("在分集目录中可以追加压缩包。");
+                            ui.label("打开加密压缩包时会自动尝试密码本。");
+                        });
                     });
                 });
-
-                ui.add_space(16.0);
-
-                // Action Cards Row
-                let avail_w = ui.available_width();
-                let gap = 12.0;
-                let primary_w = (avail_w - gap * 2.0) * 0.44;
-                let secondary_w = (avail_w - gap * 2.0 - primary_w) * 0.5;
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if action_card(
-                        ui,
-                        Vec2::new(primary_w, 78.0),
-                        ACCENT_BLUE,
-                        Stroke::NONE,
-                        "打开压缩包",
-                        Color32::from_rgb(7, 19, 38),
-                        "支持 ZIP / 7Z / RAR / TAR、加密包、分卷包及一次多选合看",
-                        Color32::from_rgb(22, 41, 71),
-                    )
-                    .clicked()
-                    {
-                        self.pick_files_and_open(ctx, false);
-                    }
-
-                    if action_card(
-                        ui,
-                        Vec2::new(secondary_w, 78.0),
-                        BG_SURFACE_ELEV,
-                        Stroke::new(1.0_f32, DIVIDER),
-                        "多选合看 / 分卷",
-                        TEXT_PRIMARY,
-                        "如 01/02、第一章/第二章连看",
-                        TEXT_SECONDARY,
-                    )
-                    .clicked()
-                    {
-                        self.pick_files_and_open(ctx, false);
-                    }
-
-                    if action_card(
-                        ui,
-                        Vec2::new(secondary_w, 78.0),
-                        BG_SURFACE_ELEV,
-                        Stroke::new(1.0_f32, DIVIDER),
-                        "从文件夹打开",
-                        ACCENT_BLUE,
-                        "自动合卷 / 批量勾选合看",
-                        TEXT_SECONDARY,
-                    )
-                    .clicked()
-                    {
-                        self.pick_folder_and_scan();
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                // Quick Tips Card
-                Frame::none()
-                    .fill(Color32::from_rgb(20, 26, 36))
-                    .stroke(Stroke::new(1.0_f32, DIVIDER))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("快捷操作").size(13.0).strong().color(ACCENT_BLUE));
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(
-                                "• 方向键 / 滚轮 / 音量键翻页 · Ctrl+滚轮或双击放大 · 单击画面显隐菜单 · F11 全屏\n\
-                                 • 顶部支持单页 / 多列瀑布流 / 竖向连看、智能分集目录（可追加压缩包）、名称/时间排序\n\
-                                 • 右上角「密码本」可预设常用密码，打开加密压缩包时自动依次尝试解锁"
-                            )
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
-
-                ui.add_space(16.0);
+                ui.add_space(20.0);
+                let height = (ui.available_height() * 0.40).clamp(188.0, 256.0);
+                let (hero, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+                ui.painter().rect_filled(hero, Rounding::same(24.0), Color32::from_rgb(25, 35, 74));
+                ui.painter().rect_stroke(
+                    hero.shrink(0.8),
+                    Rounding::same(24.0),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 180, 255, 72)),
+                );
+                let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                if dragging {
+                    ui.painter().rect_stroke(hero.shrink(2.0), 22.0, Stroke::new(3.0, ACCENT_BLUE));
+                }
+                let text_origin = Pos2::new(hero.left() + 34.0, hero.center().y - 56.0);
+                let p = ui.painter();
+                p.text(text_origin, egui::Align2::LEFT_CENTER,
+                    if dragging { "松开即可打开" } else { "拖入压缩包或文件夹" },
+                    egui::FontId::proportional(26.0), Color32::WHITE);
+                p.text(text_origin + Vec2::new(0.0, 36.0), egui::Align2::LEFT_CENTER,
+                    "支持 ZIP、7Z、RAR、TAR，可多选连看或合并分卷",
+                    egui::FontId::proportional(14.0), Color32::from_rgb(218, 226, 248));
+                let stack_buttons = hero.width() < 386.0;
+                let button_top = Pos2::new(
+                    hero.left() + 34.0,
+                    hero.center().y + if stack_buttons { -2.0 } else { 8.0 },
+                );
+                let first_button = home_button(ui, button_top, "打开压缩包", true);
+                if first_button.clicked() {
+                    self.pick_files_and_open(ctx, false);
+                }
+                let second_pos = if stack_buttons {
+                    button_top + Vec2::new(0.0, 52.0)
+                } else {
+                    button_top + Vec2::new(158.0, 0.0)
+                };
+                if home_button(ui, second_pos, "从文件夹打开", false).clicked() {
+                    self.pick_folder_and_scan();
+                }
+                ui.add_space(24.0);
 
                 // Discreet History Section Header (5 taps on "历史记录" within 3s enters Private Space)
                 let in_priv = self.session.in_private_view();
@@ -1117,12 +1082,15 @@ impl ZipPicViewerApp {
                     let title_resp = ui.add(
                         egui::Label::new(
                             RichText::new(title_text)
-                                .size(16.0)
+                                .size(20.0)
                                 .strong()
                                 .color(title_color),
                         )
                         .sense(Sense::click()),
                     );
+                    if !items.is_empty() {
+                        ui.label(RichText::new(items.len().to_string()).color(TEXT_MUTED).size(15.0));
+                    }
                     if title_resp.clicked() && !in_priv {
                         if self.tap_detector.record_tap(Instant::now()) {
                             self.request_enter_private_space(ctx);
@@ -1134,7 +1102,7 @@ impl ZipPicViewerApp {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("清空").size(12.0).color(TEXT_SECONDARY),
+                                        RichText::new("清空").size(14.0).color(ACCENT_BLUE),
                                     )
                                     .frame(false),
                                 )
@@ -1219,14 +1187,20 @@ impl ZipPicViewerApp {
 
                 // History List
                 if items.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        let empty_txt = if in_priv {
-                            "加密空间暂无记录\n在此直接打开压缩包，或点击右上角“导入”从历史记录移入"
-                        } else {
-                            "暂无历史记录\n点击上方按钮或直接拖入压缩包开始浏览"
-                        };
-                        ui.label(RichText::new(empty_txt).size(14.0).color(TEXT_MUTED));
-                    });
+                    let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                    let center = area.center();
+                    let p = ui.painter();
+                    let clock = center - Vec2::new(0.0, 35.0);
+                    let line = Stroke::new(2.5, TEXT_MUTED);
+                    p.circle_stroke(clock, 19.0, line);
+                    p.line_segment([clock - Vec2::new(0.0, 10.0), clock], line);
+                    p.line_segment([clock, clock + Vec2::new(8.0, 5.0)], line);
+                    p.text(center + Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER,
+                        if in_priv { "加密空间暂无记录" } else { "暂无历史记录" },
+                        egui::FontId::proportional(17.0), TEXT_PRIMARY);
+                    p.text(center + Vec2::new(0.0, 42.0), egui::Align2::CENTER_CENTER,
+                        if in_priv { "打开压缩包，或从历史记录导入" } else { "打开过的压缩包和阅读进度会显示在这里" },
+                        egui::FontId::proportional(14.0), TEXT_MUTED);
                 } else {
                     let mut open_req: Option<Vec<PathBuf>> = None;
                     let mut remove_req: Option<String> = None;
@@ -1234,52 +1208,7 @@ impl ZipPicViewerApp {
 
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         for rec in &items {
-                            let resp = Frame::none()
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if in_priv {
-                                        Color32::from_rgb(65, 52, 108)
-                                    } else {
-                                        DIVIDER
-                                    },
-                                ))
-                                .rounding(Rounding::same(12.0))
-                                .inner_margin(Margin::symmetric(14.0, 10.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let title = if in_priv {
-                                                format!("[私密] {}", rec.display_name)
-                                            } else {
-                                                rec.display_name.clone()
-                                            };
-                                            ui.label(
-                                                RichText::new(title)
-                                                    .size(14.0)
-                                                    .strong()
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                            let pg_info = if rec.image_count > 0 {
-                                                let p = (rec.last_page + 1).clamp(1, rec.image_count);
-                                                format!("共 {} 张 · 上次看到第 {} 页", rec.image_count, p)
-                                            } else {
-                                                "点击浏览".to_string()
-                                            };
-                                            let ts = format_timestamp(rec.last_opened);
-                                            let meta = if ts.is_empty() {
-                                                pg_info
-                                            } else {
-                                                format!("{pg_info}   |   {ts}")
-                                            };
-                                            ui.label(RichText::new(meta).size(12.0).color(TEXT_SECONDARY));
-                                        });
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click());
-
+                            let resp = history_row(ui, rec, in_priv);
                             if resp.clicked() {
                                 open_req = Some(rec.paths.iter().map(PathBuf::from).collect());
                             }
@@ -1397,28 +1326,27 @@ impl ZipPicViewerApp {
     fn ui_single_page(&mut self, ui: &mut Ui, rect: Rect) {
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
 
-        // Handle scroll wheel (Ctrl+wheel zoom, wheel page turn)
+        // Handle scroll wheel. Raw wheel steps page at normal zoom, while
+        // smooth deltas keep zoomed-image panning responsive.
         if resp.hovered() {
-            let (scroll_y, ctrl, hover_pos) = ui.ctx().input(|i| {
+            let (raw_y, smooth_y, ctrl, hover_pos) = ui.ctx().input(|i| {
                 (
+                    i.raw_scroll_delta.y,
                     i.smooth_scroll_delta.y,
                     i.modifiers.ctrl || i.modifiers.command,
                     i.pointer.hover_pos(),
                 )
             });
-            if scroll_y.abs() > 1.0 {
+            if raw_y.abs() > 0.1 || smooth_y.abs() > 0.1 {
                 if ctrl {
-                    let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    let direction = if raw_y.abs() > 0.1 { raw_y } else { smooth_y };
+                    let factor = if direction > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     let anchor = hover_pos.unwrap_or(rect.center());
                     self.apply_zoom(self.zoom * factor, anchor, rect);
                 } else if self.zoom > 1.02 {
-                    self.pan.y += scroll_y * 1.4;
-                } else if scroll_y.abs() >= 15.0 {
-                    // Use raw scroll steps so one notch = one page
-                    let raw_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
-                    if raw_y.abs() > 0.1 {
-                        self.step_page(if raw_y > 0.0 { -1 } else { 1 });
-                    }
+                    self.pan.y += (if smooth_y.abs() > 0.1 { smooth_y } else { raw_y }) * 1.4;
+                } else if raw_y.abs() > 0.1 {
+                    self.step_page(if raw_y > 0.0 { -1 } else { 1 });
                 }
             }
         }
@@ -1449,12 +1377,12 @@ impl ZipPicViewerApp {
         }
 
         // Draw current image
-        let entry = self.sorted_entries[self.current_index].clone();
+        let entry = &self.sorted_entries[self.current_index];
         let mut tex_size_and_id: Option<(egui::TextureId, Vec2)> = None;
         let mut decode_failed = false;
 
         if let Some(cache) = &mut self.image_cache {
-            match cache.get_full(&entry) {
+            match cache.get_full(entry) {
                 Some(Some(tex)) => {
                     tex_size_and_id = Some((tex.id(), tex.size_vec2()));
                 }
@@ -1467,6 +1395,7 @@ impl ZipPicViewerApp {
                     }
                 }
             }
+            cache.preload_adjacent(&self.sorted_entries, self.current_index);
         }
 
         let painter = ui.painter_at(rect);
@@ -1540,7 +1469,7 @@ impl ZipPicViewerApp {
             let col_w = ((w - side * 2.0 - gap * (cols - 1) as f32) / cols as f32).max(140.0);
             let mut col_y = vec![top_pad; cols];
 
-            for e in &self.sorted_entries {
+            for e in self.sorted_entries.iter() {
                 let ar = self
                     .image_cache
                     .as_ref()
@@ -1562,7 +1491,7 @@ impl ZipPicViewerApp {
             let target_w = w.min(1080.0);
             let x = (w - target_w) * 0.5;
             let mut cur_y = top_pad;
-            for e in &self.sorted_entries {
+            for e in self.sorted_entries.iter() {
                 let ar = self
                     .image_cache
                     .as_ref()
@@ -1617,19 +1546,18 @@ impl ZipPicViewerApp {
                 }
 
                 let painter = ui.painter();
-                let entries_snapshot = self.sorted_entries.clone();
 
                 for (i, local_r) in item_rects.iter().enumerate() {
                     if local_r.bottom() < vis_top || local_r.top() > vis_bot {
                         continue;
                     }
                     let screen_r = local_r.translate(origin.to_vec2());
-                    let entry = &entries_snapshot[i];
+                    let entry = &self.sorted_entries[i];
 
                     if is_grid {
-                        painter.rect_filled(screen_r, Rounding::same(10.0), Color32::from_rgb(26, 32, 45));
+                        painter.rect_filled(screen_r, Rounding::same(10.0), BG_SURFACE);
                     } else {
-                        painter.rect_filled(screen_r, Rounding::ZERO, Color32::from_rgb(17, 21, 30));
+                        painter.rect_filled(screen_r, Rounding::ZERO, BG_PRIMARY);
                     }
 
                     let tex_id_opt = if let Some(cache) = &mut self.image_cache {
@@ -1716,17 +1644,19 @@ impl ZipPicViewerApp {
     }
 
     fn ui_top_overlay(&mut self, ctx: &Context, full_rect: Rect) {
-        let top_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 56.0));
+        let top_rect = full_rect.shrink(12.0);
         egui::Area::new(Id::new("viewer_top_overlay"))
             .fixed_pos(top_rect.min)
             .order(Order::Foreground)
             .show(ctx, |ui| {
-                Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(11, 15, 23, 232))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+                let glass = Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(22, 23, 31, 201))
+                    .rounding(24.0)
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
-                        ui.set_width(full_rect.width() - 28.0);
+                        ui.set_width(top_rect.width() - 28.0);
+                        ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
                         ui.horizontal(|ui| {
                             if overlay_btn(ui, "← 返回", false).clicked() {
                                 self.return_home(ctx);
@@ -1759,25 +1689,21 @@ impl ZipPicViewerApp {
                                 arc_name.to_string()
                             };
 
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(cur_name)
-                                        .size(14.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.label(RichText::new(ep_sub).size(11.0).color(TEXT_SECONDARY));
+                            let title_width = (ui.available_width() - 470.0).max(90.0);
+                            ui.allocate_ui_with_layout(Vec2::new(title_width, 40.0), Layout::top_down(Align::Min), |ui| {
+                                ui.add(egui::Label::new(RichText::new(cur_name).size(15.0).color(TEXT_PRIMARY)).truncate());
+                                ui.add(egui::Label::new(RichText::new(ep_sub).size(12.0).color(TEXT_SECONDARY)).truncate());
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if overlay_btn(ui, "全屏 (F11)", self.is_fullscreen).clicked() {
+                                if overlay_btn(ui, "全屏", self.is_fullscreen).clicked() {
                                     self.toggle_fullscreen(ctx);
                                 }
 
                                 // Sort dropdown menu
                                 let mut picked_sort: Option<SortType> = None;
                                 ui.menu_button(
-                                    RichText::new(format!("排序: {}", self.sort_type.short_label()))
+                                    RichText::new(format!("{}  ▾", self.sort_type.short_label()))
                                         .size(12.0)
                                         .color(TEXT_PRIMARY),
                                     |ui| {
@@ -1798,9 +1724,9 @@ impl ZipPicViewerApp {
 
                                 // Volume paging toggle
                                 let vol_lbl = if self.volume_paging {
-                                    "音量翻页: 开"
+                                    "音量翻页 · 开"
                                 } else {
-                                    "音量翻页: 关"
+                                    "音量翻页 · 关"
                                 };
                                 if overlay_btn(ui, vol_lbl, self.volume_paging).clicked() {
                                     self.volume_paging = !self.volume_paging;
@@ -1815,7 +1741,7 @@ impl ZipPicViewerApp {
                                 // View mode dropdown menu
                                 let mut picked_mode: Option<ViewMode> = None;
                                 ui.menu_button(
-                                    RichText::new(format!("视图: {}", self.view_mode.short_label()))
+                                    RichText::new(format!("{}  ▾", self.view_mode.short_label()))
                                         .size(12.0)
                                         .color(TEXT_PRIMARY),
                                     |ui| {
@@ -1848,24 +1774,27 @@ impl ZipPicViewerApp {
                             });
                         });
                     });
+                glass_rim(ui, glass.response.rect, 24.0);
             });
     }
 
     fn ui_bottom_overlay(&mut self, ctx: &Context, full_rect: Rect) {
         let has_ep_bar = self.active_episode_idx.is_some();
-        let panel_h = if has_ep_bar { 196.0 } else { 168.0 };
-        let origin = Pos2::new(full_rect.left(), (full_rect.bottom() - panel_h).max(60.0));
+        let panel_h = if has_ep_bar { 208.0 } else { 174.0 };
+        let panel_w = (full_rect.width() - 24.0).min(1056.0);
+        let origin = Pos2::new(full_rect.center().x - panel_w * 0.5, (full_rect.bottom() - panel_h).max(60.0));
 
         egui::Area::new(Id::new("viewer_bottom_overlay"))
             .fixed_pos(origin)
             .order(Order::Foreground)
             .show(ctx, |ui| {
-                Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(11, 15, 23, 236))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+                let glass = Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(22, 23, 31, 201))
+                    .rounding(24.0)
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
-                        ui.set_width(full_rect.width() - 32.0);
+                        ui.set_width(panel_w - 32.0);
 
                         // Single-episode quick navigation row
                         if let Some(ep_i) = self.active_episode_idx {
@@ -1942,10 +1871,7 @@ impl ZipPicViewerApp {
                         // Page indicator + metadata
                         let total = self.sorted_entries.len();
                         let meta_text = if let Some(e) = self.sorted_entries.get(self.current_index) {
-                            let mut parts = vec![
-                                self.view_mode.short_label().to_string(),
-                                self.sort_type.short_label().to_string(),
-                            ];
+                            let mut parts = Vec::new();
                             let ts = format_timestamp(e.last_modified);
                             if !ts.is_empty() {
                                 parts.push(ts);
@@ -1974,8 +1900,8 @@ impl ZipPicViewerApp {
 
                         // Horizontal Virtualized Thumbnail Strip
                         let strip_w = ui.available_width();
-                        let item_w = 72.0f32;
-                        let item_h = 92.0f32;
+                        let item_w = 55.0f32;
+                        let item_h = 70.0f32;
                         let gap = 8.0f32;
                         let stride = item_w + gap;
                         let pad_x = 10.0f32;
@@ -2029,21 +1955,20 @@ impl ZipPicViewerApp {
                                 let last = ((vis_r / stride) as usize + 3).min(total.saturating_sub(1));
 
                                 let painter = ui.painter();
-                                let entries_snap = self.sorted_entries.clone();
                                 for i in first..=last {
                                     let x = canvas_rect.left() + pad_x + i as f32 * stride;
                                     let y = canvas_rect.top() + 3.0;
                                     let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(item_w, item_h));
                                     let is_sel = i == self.current_index;
 
-                                    painter.rect_filled(r, Rounding::same(7.0), Color32::from_rgb(29, 35, 48));
+                                    painter.rect_filled(r, Rounding::same(7.0), BG_SURFACE_ELEV);
 
                                     if let Some(cache) = &mut self.image_cache {
-                                        if let Some(Some(tex)) = cache.get_thumb(&entries_snap[i]) {
+                                        if let Some(Some(tex)) = cache.get_thumb(&self.sorted_entries[i]) {
                                             // Center-crop UV calculation
                                             let tsz = tex.size_vec2();
                                             let uv = center_crop_uv(tsz, Vec2::new(item_w, item_h));
-                                            painter.image(tex.id(), r, uv, Color32::WHITE);
+                                            egui::Image::new(tex).uv(uv).rounding(7.0).paint_at(ui, r);
                                         } else {
                                             painter.text(
                                                 r.center(),
@@ -2072,6 +1997,7 @@ impl ZipPicViewerApp {
                                         ),
                                     );
 
+                                    if !is_sel { continue; }
                                     let btxt = (i + 1).to_string();
                                     let bw = (10.0 + btxt.len() as f32 * 6.5).max(22.0);
                                     let br = Rect::from_min_size(
@@ -2109,6 +2035,7 @@ impl ZipPicViewerApp {
                             }
                         }
                     });
+                glass_rim(ui, glass.response.rect, 24.0);
             });
     }
 
@@ -2450,7 +2377,7 @@ impl ZipPicViewerApp {
                 );
                 ui.separator();
 
-                let groups_snap = self.episode_result.groups.clone();
+                let groups_snap = &self.episode_result.groups;
                 ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
                     for (idx, grp) in groups_snap.iter().enumerate() {
                         let is_cur = hl_idx == Some(idx);
@@ -2465,7 +2392,7 @@ impl ZipPicViewerApp {
                                     // Episode cover thumbnail
                                     let (cr, _) = ui.allocate_exact_size(Vec2::new(42.0, 56.0), Sense::hover());
                                     ui.painter().rect_filled(cr, Rounding::same(5.0), Color32::from_rgb(18, 23, 34));
-                                    if let Some(first_e) = grp.entries.first() {
+                                    if let Some(first_e) = grp.entries.first().filter(|_| ui.is_rect_visible(cr)) {
                                         if let Some(cache) = &mut self.image_cache {
                                             if let Some(Some(tex)) = cache.get_thumb(first_e) {
                                                 let uv = center_crop_uv(tex.size_vec2(), Vec2::new(42.0, 56.0));
@@ -2972,7 +2899,7 @@ impl ZipPicViewerApp {
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(Color32::from_rgba_unmultiplied(20, 26, 38, 236))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 155, 255, 130)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(86, 167, 255, 130)))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::symmetric(16.0, 8.0))
                     .show(ui, |ui| {
@@ -3002,78 +2929,128 @@ impl eframe::App for ZipPicViewerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let cache = self.image_cache.take();
         self.close_archive();
+        if let Some(cache) = cache {
+            cache.shutdown_and_wait();
+        }
         self.session.lock();
     }
 }
 
 // ---- UI Helpers ----
 
-#[allow(clippy::too_many_arguments)]
-fn action_card(
-    ui: &mut Ui,
-    size: Vec2,
-    fill: Color32,
-    stroke: Stroke,
-    title: &str,
-    title_color: Color32,
-    subtitle: &str,
-    sub_color: Color32,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let bg = if resp.hovered() {
-        Color32::from_rgb(
-            fill.r().saturating_add(14),
-            fill.g().saturating_add(14),
-            fill.b().saturating_add(14),
-        )
-    } else {
-        fill
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(14.0), bg);
-    if stroke.width > 0.0 {
-        painter.rect_stroke(rect, Rounding::same(14.0), stroke);
+fn draw_album(p: &egui::Painter, rect: Rect, bg: Color32, ink: Color32) {
+    p.rect_filled(rect, rect.width() * 0.27, bg);
+    let photo = rect.shrink2(rect.size() * Vec2::new(0.19, 0.235));
+    p.rect_stroke(photo, 4.0, Stroke::new(1.8, ink));
+    p.circle_filled(photo.left_top() + Vec2::splat(6.0), 2.1, ink);
+    p.add(egui::Shape::line(vec![
+        photo.left_bottom() - Vec2::new(0.0, 5.0),
+        photo.center() + Vec2::new(-4.0, 1.0),
+        photo.center() + Vec2::new(0.0, 4.0),
+        photo.center() + Vec2::new(6.0, -3.0),
+        photo.right_center() + Vec2::new(0.0, 2.0),
+    ], Stroke::new(1.8, ink)));
+}
+
+fn glass_rim(ui: &Ui, rect: Rect, radius: f32) {
+    let p = ui.painter();
+    let edge = rect.shrink(0.8);
+    p.rect_stroke(edge, radius, Stroke::new(1.0, Color32::from_white_alpha(48)));
+    let pointer = ui.ctx().pointer_hover_pos().filter(|pos| rect.expand(36.0).contains(*pos));
+    let hotspot = pointer.map_or(rect.left() + rect.width() * 0.24, |pos| pos.x);
+    let left = edge.left() + radius;
+    let right = edge.right() - radius;
+    let mut shine = egui::Mesh::default();
+    for i in 0..=32u32 {
+        let x = egui::lerp(left..=right, i as f32 / 32.0);
+        let distance = (x - hotspot) / (rect.width() * 0.15).clamp(30.0, 160.0);
+        let opacity = (-distance * distance).exp() * if pointer.is_some() { 185.0 } else { 98.0 };
+        shine.colored_vertex(Pos2::new(x, edge.top()), Color32::from_white_alpha(opacity as u8));
+        shine.colored_vertex(Pos2::new(x, edge.top() + 3.0), Color32::TRANSPARENT);
+        if i > 0 {
+            let j = i * 2;
+            shine.add_triangle(j - 2, j - 1, j);
+            shine.add_triangle(j, j - 1, j + 1);
+        }
     }
-    painter.text(
-        Pos2::new(rect.left() + 18.0, rect.top() + 25.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        egui::FontId::proportional(16.0),
-        title_color,
-    );
-    painter.text(
-        Pos2::new(rect.left() + 18.0, rect.top() + 52.0),
-        egui::Align2::LEFT_CENTER,
-        subtitle,
-        egui::FontId::proportional(12.0),
-        sub_color,
-    );
+    p.add(shine);
+}
+
+fn home_button(ui: &mut Ui, pos: Pos2, title: &str, primary: bool) -> egui::Response {
+    let rect = Rect::from_min_size(pos, Vec2::new(if primary { 146.0 } else { 160.0 }, 44.0));
+    let response = ui.interact(rect, ui.id().with(title), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    let highlight = response.hovered() || response.has_focus();
+    let hover = ui.ctx().animate_bool_with_time(response.id, highlight, 0.16);
+    let rect = rect.expand(if response.is_pointer_button_down_on() { -1.0 } else { 1.5 * hover });
+    let p = ui.painter();
+    let ink = if primary { Color32::from_rgb(24, 40, 83) } else { Color32::WHITE };
+    let alpha = if response.is_pointer_button_down_on() { 100 } else { 36 + (36.0 * hover) as u8 };
+    p.rect_filled(rect, 22.0, if primary {
+        if highlight { Color32::from_rgb(213, 233, 255) } else { Color32::WHITE }
+    } else { Color32::from_white_alpha(alpha) });
+    glass_rim(ui, rect, 22.0);
+    let c = rect.left_center() + Vec2::new(28.0, 0.0);
+    let pen = Stroke::new(1.7, ink);
+    if primary {
+        p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], pen);
+        p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], pen);
+    } else {
+        p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(19.0, 12.0)), 2.5, pen);
+        p.add(egui::Shape::line(vec![
+            c + Vec2::new(-9.5, -1.0), c + Vec2::new(-9.5, -7.0),
+            c + Vec2::new(-2.0, -7.0), c + Vec2::new(1.0, -4.5),
+        ], pen));
+    }
+    p.text(rect.center() + Vec2::new(12.0, 0.0), egui::Align2::CENTER_CENTER, title,
+        egui::FontId::proportional(15.0), ink);
+    response
+}
+
+fn history_row(ui: &mut Ui, rec: &RecentArchive, private: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 78.0), Sense::click());
+    let p = ui.painter();
+    let accent = if private { ACCENT_PRIVATE } else { ACCENT_BLUE };
+    let active = resp.hovered() || resp.has_focus();
+    p.rect_filled(r, 16.0, if active { BG_SURFACE_ELEV } else { BG_SURFACE });
+    let icon = Rect::from_center_size(r.left_center() + Vec2::new(40.0, 0.0), Vec2::splat(46.0));
+    draw_album(p, icon, accent.gamma_multiply(0.16), accent);
+    let start = r.left_center() + Vec2::new(80.0, 0.0);
+    let title_rect = Rect::from_min_size(start + Vec2::new(0.0, -27.0), Vec2::new(r.width() - 270.0, 27.0));
+    ui.put(title_rect, egui::Label::new(RichText::new(&rec.display_name).size(16.0)
+        .color(TEXT_PRIMARY)).truncate().selectable(false).sense(Sense::hover()));
+    let p = ui.painter();
+    let date = format_timestamp(rec.last_opened);
+    p.text(start + Vec2::new(0.0, 14.0), egui::Align2::LEFT_CENTER, date,
+        egui::FontId::proportional(13.0), TEXT_MUTED);
+    if rec.image_count > 0 {
+        let page = rec.last_page.saturating_add(1).min(rec.image_count);
+        let end = r.right_center() - Vec2::new(52.0, 0.0);
+        p.text(end - Vec2::new(0.0, 10.0), egui::Align2::RIGHT_CENTER,
+            format!("{} / {} 张", page, rec.image_count), egui::FontId::proportional(13.0), TEXT_SECONDARY);
+        let mut track = Rect::from_min_size(end + Vec2::new(-116.0, 10.0), Vec2::new(116.0, 4.0));
+        p.rect_filled(track, 2.0, Color32::from_white_alpha(34));
+        track.max.x = track.left() + (116.0 * page as f32 / rec.image_count as f32).max(4.0);
+        p.rect_filled(track, 2.0, accent);
+    }
+    let tip = r.right_center() - Vec2::new(20.0, 0.0);
+    p.add(egui::Shape::line(vec![tip - Vec2::new(6.0, 6.0), tip, tip + Vec2::new(-6.0, 6.0)],
+        Stroke::new(1.8, if active { accent } else { TEXT_MUTED })));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn overlay_btn(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(91, 155, 255, 64)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
-    };
-    let stroke = if active {
-        Stroke::new(1.0_f32, ACCENT_BLUE)
-    } else {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28))
-    };
-    let color = if active {
-        Color32::from_rgb(143, 192, 255)
-    } else {
-        TEXT_PRIMARY
-    };
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .rounding(Rounding::same(8.0)),
-    )
+    let fill = if active { Color32::from_rgb(25, 82, 145) } else { Color32::from_white_alpha(22) };
+    let response = ui.add(egui::Button::new(RichText::new(text).size(13.0).color(TEXT_PRIMARY))
+        .fill(fill).stroke(Stroke::NONE).rounding(15.0).min_size(Vec2::new(0.0, 30.0)))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(response.rect, 15.0, Color32::from_white_alpha(22));
+    }
+    response
 }
 
 fn center_crop_uv(tex_size: Vec2, target_size: Vec2) -> Rect {
@@ -3141,15 +3118,23 @@ fn setup_fonts_and_style(ctx: &Context) {
     visuals.window_fill = BG_SURFACE;
     visuals.panel_fill = BG_PRIMARY;
     visuals.window_stroke = Stroke::new(1.0_f32, DIVIDER);
-    visuals.window_rounding = Rounding::same(12.0);
+    visuals.window_rounding = Rounding::same(18.0);
+    visuals.menu_rounding = Rounding::same(12.0);
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.inactive.bg_fill = BG_SURFACE_ELEV;
     visuals.widgets.inactive.weak_bg_fill = BG_SURFACE_ELEV;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 53, 73);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(35, 55, 88);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(91, 155, 255, 70);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(61, 61, 67);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(44, 76, 112);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(86, 167, 255, 70);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    visuals.widgets.inactive.rounding = Rounding::same(8.0);
+    visuals.widgets.hovered.rounding = Rounding::same(8.0);
+    visuals.widgets.active.rounding = Rounding::same(8.0);
     ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.window_margin = Margin::same(18.0);
+        style.spacing.menu_margin = Margin::same(8.0);
+    });
 }
 
 #[cfg(windows)]

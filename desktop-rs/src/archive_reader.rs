@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use encoding_rs::GB18030;
@@ -50,6 +50,9 @@ pub trait ArchiveReader: Send + Sync {
     fn archive_name(&self) -> &str;
     fn list_images(&self) -> &[ImageEntry];
     fn read_entry_bytes(&self, entry: &ImageEntry) -> Option<Vec<u8>>;
+
+    /// The viewer is closing this archive. Stop long-running reads at a safe boundary.
+    fn cancel_pending_reads(&self) {}
 }
 
 pub fn is_supported_image(path: &str) -> bool {
@@ -154,6 +157,10 @@ impl Read for ConcatSeekableFile {
             }
             written += n;
             self.pos += n as u64;
+            if n < want {
+                // A short read can still leave us in the current volume.
+                break;
+            }
             seg += 1;
         }
         Ok(written)
@@ -289,7 +296,12 @@ fn zip_dt_to_ts(dt: Option<zip::DateTime>) -> i64 {
 fn build_spanned_zip_stream(paths: &[PathBuf]) -> Result<ZipStream, ArchiveError> {
     let mut concat = ConcatSeekableFile::open(paths)
         .map_err(|e| ArchiveError::Other(format!("无法打开分卷文件：{e}")))?;
-    let last_bytes = std::fs::read(paths.last().unwrap())
+    // The end record is at most one 16-bit comment length from the end.
+    let tail_len = concat.sizes.last().copied().unwrap_or(0).min(22 + u16::MAX as u64);
+    let mut last_bytes = vec![0; tail_len as usize];
+    concat
+        .seek(SeekFrom::End(-(tail_len as i64)))
+        .and_then(|_| concat.read_exact(&mut last_bytes))
         .map_err(|e| ArchiveError::Other(format!("无法读取主卷：{e}")))?;
 
     let eocd_sig = b"PK\x05\x06";
@@ -378,9 +390,112 @@ fn build_spanned_zip_stream(paths: &[PathBuf]) -> Result<ZipStream, ArchiveError
     }))
 }
 
+// ZipArchive clones share the parsed directory. Give each decoder a logical
+// cursor; only the physical read needs the lock, not decryption or inflation.
+#[derive(Clone)]
+struct ZipCursor {
+    source: Arc<Mutex<ZipSource>>,
+    pos: u64,
+    len: u64,
+}
+
+struct ZipSource {
+    reader: BufReader<ZipStream>,
+    pos: u64,
+}
+
+impl ZipCursor {
+    fn new(mut stream: ZipStream) -> io::Result<Self> {
+        let len = stream.seek(SeekFrom::End(0))?;
+        stream.rewind()?;
+        let reader = BufReader::with_capacity(32 * 1024, stream);
+        Ok(Self {
+            source: Arc::new(Mutex::new(ZipSource { reader, pos: 0 })),
+            pos: 0,
+            len,
+        })
+    }
+}
+
+impl Seek for ZipCursor {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.pos = match from {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid ZIP offset"))?;
+        Ok(self.pos)
+    }
+}
+
+impl Read for ZipCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let mut src = self.source.lock().map_err(|_| io::Error::other("ZIP stream poisoned"))?;
+        if self.pos != src.pos {
+            // Extra fields/comments are commonly skipped between adjacent
+            // central records. Preserve buffered data for short forward seeks.
+            let delta = self.pos as i128 - src.pos as i128;
+            if let Ok(relative) = i64::try_from(delta) {
+                src.reader.seek_relative(relative)?;
+            } else {
+                src.reader.seek(SeekFrom::Start(self.pos))?;
+            }
+            src.pos = self.pos;
+        }
+        let n = src.reader.read(buf)?;
+        self.pos += n as u64;
+        src.pos = self.pos;
+        Ok(n)
+    }
+}
+
+struct ZipInfo {
+    size: u64,
+    encrypted: bool,
+    modified: Option<zip::DateTime>,
+}
+
+// zip 2.x by_index_raw seeks to each local header. Read only the listing
+// fields sequentially and match every name against the library's index.
+// Unknown layouts, duplicate names, legacy encodings and ZIP64 sizes fall
+// back to the library. All data offsets and extraction stay with zip.
+fn directory_info(mut cursor: ZipCursor, archive: &zip::ZipArchive<ZipCursor>) -> Option<Vec<ZipInfo>> {
+    cursor.seek(SeekFrom::Start(archive.central_directory_start())).ok()?;
+    let mut info = Vec::with_capacity(archive.len());
+    let mut name = Vec::new();
+    for expected in archive.file_names() {
+        let mut header = [0; 46];
+        cursor.read_exact(&mut header).ok()?;
+        let word = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]);
+        let size = u32::from_le_bytes(header[24..28].try_into().ok()?);
+        if &header[..4] != b"PK\x01\x02" || size == u32::MAX {
+            return None;
+        }
+        name.resize(word(28) as usize, 0);
+        cursor.read_exact(&mut name).ok()?;
+        if name != expected.as_bytes() {
+            return None;
+        }
+        let skip = i64::from(word(30)) + i64::from(word(32));
+        cursor.seek(SeekFrom::Current(skip)).ok()?;
+        info.push(ZipInfo {
+            size: size as u64,
+            encrypted: word(8) & 1 != 0,
+            modified: zip::DateTime::try_from_msdos(word(14), word(12)).ok(),
+        });
+    }
+    let mut end = [0; 4];
+    cursor.read_exact(&mut end).ok()?;
+    matches!(&end, b"PK\x05\x06" | b"PK\x06\x06").then_some(info)
+}
+
 pub struct ZipArchiveReader {
     name: String,
-    archive: Mutex<zip::ZipArchive<ZipStream>>,
+    archive: zip::ZipArchive<ZipCursor>,
     password: Option<Vec<u8>>,
     index_map: HashMap<String, usize>,
     probe_cache: Mutex<HashMap<String, Vec<u8>>>,
@@ -408,7 +523,8 @@ impl ZipArchiveReader {
             )
         };
 
-        let mut zf = zip::ZipArchive::new(stream)
+        let cursor = ZipCursor::new(stream).map_err(|e| ArchiveError::Other(e.to_string()))?;
+        let mut zf = zip::ZipArchive::new(cursor.clone())
             .map_err(|e| ArchiveError::Other(format!("ZIP 解析失败：{e}")))?;
 
         let mut images = Vec::new();
@@ -416,26 +532,25 @@ impl ZipArchiveReader {
         let mut first_encrypted: Option<(String, usize)> = None;
         let mut img_idx = 0usize;
 
+        let directory = directory_info(cursor, &zf);
         for i in 0..zf.len() {
-            let entry_info = match zf.by_index_raw(i) {
-                Ok(f) => {
-                    let is_dir = f.is_dir();
-                    let raw_name = f.name_raw().to_vec();
-                    let size = f.size();
-                    let encrypted = f.encrypted();
-                    let mod_ts = zip_dt_to_ts(f.last_modified());
-                    (is_dir, raw_name, size, encrypted, mod_ts)
-                }
-                Err(_) => continue,
+            let (decoded_path, size, encrypted, modified) = if let Some(ref info) = directory {
+                let row = &info[i];
+                let name = zf.name_for_index(i).expect("index within ZIP directory");
+                (name.to_owned(), row.size, row.encrypted, row.modified)
+            } else {
+                let Ok(file) = zf.by_index_raw(i) else { continue };
+                (
+                    decode_zip_name(file.name_raw()),
+                    file.size(),
+                    file.encrypted(),
+                    file.last_modified(),
+                )
             };
-            let (is_dir, raw_name, size, encrypted, mod_ts) = entry_info;
-            if is_dir {
-                continue;
-            }
-            let decoded_path = decode_zip_name(&raw_name);
             if !is_supported_image(&decoded_path) {
                 continue;
             }
+            let mod_ts = zip_dt_to_ts(modified);
             let id = format!("{img_idx}_{decoded_path}");
             index_map.insert(id.clone(), i);
             if encrypted && first_encrypted.is_none() {
@@ -487,7 +602,7 @@ impl ZipArchiveReader {
 
         Ok(Self {
             name: archive_name,
-            archive: Mutex::new(zf),
+            archive: zf,
             password: pwd_bytes,
             index_map,
             probe_cache: Mutex::new(probe_cache),
@@ -527,8 +642,8 @@ impl ArchiveReader for ZipArchiveReader {
             }
         }
         let &zip_idx = self.index_map.get(&entry.id)?;
-        let mut zf = self.archive.lock().ok()?;
-        let mut buf = Vec::new();
+        let mut zf = self.archive.clone();
+        let mut buf = Vec::with_capacity(entry.size.min(8 * 1024 * 1024) as usize);
         if let Some(ref pw) = self.password {
             let mut file = zf.by_index_decrypt(zip_idx, pw).ok()?;
             file.read_to_end(&mut buf).ok()?;
@@ -540,98 +655,8 @@ impl ArchiveReader for ZipArchiveReader {
     }
 }
 
-pub struct SevenZArchiveReader {
-    name: String,
-    _tmp_dir: TempDir,
-    extracted_map: HashMap<String, PathBuf>,
-    images: Vec<ImageEntry>,
-}
-
-impl SevenZArchiveReader {
-    pub fn open(
-        paths: &[PathBuf],
-        archive_name: String,
-        password: Option<&str>,
-    ) -> Result<Self, ArchiveError> {
-        let has_pwd = password.map(|p| !p.is_empty()).unwrap_or(false);
-        let pwd = match password {
-            Some(p) if !p.is_empty() => sevenz_rust::Password::from(p),
-            _ => sevenz_rust::Password::empty(),
-        };
-
-        let tmp_dir =
-            TempDir::new().map_err(|e| ArchiveError::Other(format!("创建临时目录失败：{e}")))?;
-
-        let mut reader = if paths.len() == 1 {
-            let f = File::open(&paths[0])
-                .map_err(|e| ArchiveError::Other(format!("无法打开 7Z 文件：{e}")))?;
-            let len = f
-                .metadata()
-                .map_err(|e| ArchiveError::Other(e.to_string()))?
-                .len();
-            sevenz_rust::SevenZReader::new(ZipStream::Single(f), len, pwd)
-                .map_err(|e| translate_7z_error(&e.to_string(), has_pwd))?
-        } else {
-            let concat = ConcatSeekableFile::open(paths)
-                .map_err(|e| ArchiveError::Other(format!("无法打开 7Z 分卷：{e}")))?;
-            let len = concat.total_size;
-            sevenz_rust::SevenZReader::new(ZipStream::Concat(concat), len, pwd)
-                .map_err(|e| translate_7z_error(&e.to_string(), has_pwd))?
-        };
-
-        let mut images = Vec::new();
-        let mut extracted_map = HashMap::new();
-        let mut idx = 0usize;
-        let tmp_root = tmp_dir.path().to_path_buf();
-
-        let extract_res = reader.for_each_entries(|entry, reader_io| {
-            if entry.is_directory() {
-                return Ok(true);
-            }
-            let path = entry.name().replace('\\', "/");
-            if !is_supported_image(&path) {
-                return Ok(true);
-            }
-            let out_file = tmp_root.join(format!("img_{idx}"));
-            let mut f = File::create(&out_file)?;
-            io::copy(reader_io, &mut f)?;
-
-            let id = format!("{idx}_{path}");
-            extracted_map.insert(id.clone(), out_file);
-            let (folder, name) = split_entry_path(&path);
-            let mod_ts = if entry.has_last_modified_date {
-                // nt_time (100ns ticks since 1601-01-01) -> Unix seconds
-                let nt = u64::from(entry.last_modified_date());
-                let unix_100ns = nt.saturating_sub(116_444_736_000_000_000);
-                (unix_100ns / 10_000_000) as i64
-            } else {
-                0
-            };
-            images.push(ImageEntry {
-                id,
-                display_path: path,
-                name,
-                folder,
-                size: entry.size(),
-                last_modified: mod_ts,
-                archive_index: idx,
-            });
-            idx += 1;
-            Ok(true)
-        });
-
-        if let Err(e) = extract_res {
-            return Err(translate_7z_error(&e.to_string(), has_pwd));
-        }
-
-        Ok(Self {
-            name: archive_name,
-            _tmp_dir: tmp_dir,
-            extracted_map,
-            images,
-        })
-    }
-}
+mod seven_z;
+pub use seven_z::SevenZArchiveReader;
 
 fn translate_7z_error(msg: &str, has_pwd: bool) -> ArchiveError {
     let l = msg.to_lowercase();
@@ -660,104 +685,108 @@ fn translate_7z_error(msg: &str, has_pwd: bool) -> ArchiveError {
     ArchiveError::Other(format!("7Z 解析失败：{msg}"))
 }
 
-impl ArchiveReader for SevenZArchiveReader {
-    fn archive_name(&self) -> &str {
-        &self.name
-    }
-
-    fn list_images(&self) -> &[ImageEntry] {
-        &self.images
-    }
-
-    fn read_entry_bytes(&self, entry: &ImageEntry) -> Option<Vec<u8>> {
-        let p = self.extracted_map.get(&entry.id)?;
-        std::fs::read(p).ok()
-    }
+enum TarStorage {
+    Indexed {
+        source: Mutex<ConcatSeekableFile>,
+        offsets: Vec<u64>,
+    },
+    Extracted(TempDir),
 }
 
 pub struct TarArchiveReader {
     name: String,
-    _tmp_dir: TempDir,
-    extracted_map: HashMap<String, PathBuf>,
+    storage: TarStorage,
     images: Vec<ImageEntry>,
 }
 
 impl TarArchiveReader {
-    pub fn open(paths: &[PathBuf], archive_name: String, is_gzip: bool) -> Result<Self, ArchiveError> {
-        let tmp_dir =
-            TempDir::new().map_err(|e| ArchiveError::Other(format!("创建临时目录失败：{e}")))?;
-
-        let stream: Box<dyn Read> = if paths.len() == 1 {
-            let f = File::open(&paths[0])
-                .map_err(|e| ArchiveError::Other(format!("无法打开 TAR 文件：{e}")))?;
-            if is_gzip {
-                Box::new(GzDecoder::new(f))
-            } else {
-                Box::new(f)
-            }
+    pub fn open(
+        paths: &[PathBuf],
+        archive_name: String,
+        is_gzip: bool,
+    ) -> Result<Self, ArchiveError> {
+        let mut source = ConcatSeekableFile::open(paths)
+            .map_err(|e| ArchiveError::Other(format!("无法打开 TAR 文件：{e}")))?;
+        let parse_error = |e| ArchiveError::Other(format!("TAR 解析失败：{e}"));
+        let (images, storage) = if is_gzip {
+            // Gzip offsets refer to decompressed bytes. Keep streaming those entries to disk.
+            let dir = TempDir::new()
+                .map_err(|e| ArchiveError::Other(format!("创建临时目录失败：{e}")))?;
+            let mut tar = tar::Archive::new(GzDecoder::new(source));
+            let images = index_tar_images(tar.entries().map_err(parse_error)?, |idx, entry| {
+                let mut out = File::create(dir.path().join(format!("img_{idx}")))?;
+                if io::copy(entry, &mut out)? != entry.size() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TAR 条目不完整",
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(parse_error)?;
+            (images, TarStorage::Extracted(dir))
         } else {
-            let c = ConcatSeekableFile::open(paths)
-                .map_err(|e| ArchiveError::Other(format!("无法打开 TAR 分卷：{e}")))?;
-            if is_gzip {
-                Box::new(GzDecoder::new(c))
-            } else {
-                Box::new(c)
-            }
+            let len = source.total_size;
+            let mut tar = tar::Archive::new(&mut source);
+            let mut offsets = Vec::new();
+            let entries = tar.entries_with_seek().map_err(parse_error)?;
+            let images = index_tar_images(entries, |_, entry| {
+                // Entry::size includes any PAX override. A seek past EOF can succeed.
+                let offset = entry.raw_file_position();
+                if offset > len || entry.size() > len - offset {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TAR 条目不完整",
+                    ));
+                }
+                offsets.push(offset);
+                Ok(())
+            })
+            .map_err(parse_error)?;
+            (
+                images,
+                TarStorage::Indexed {
+                    source: Mutex::new(source),
+                    offsets,
+                },
+            )
         };
-
-        let mut tar = tar::Archive::new(stream);
-        let mut images = Vec::new();
-        let mut extracted_map = HashMap::new();
-        let mut idx = 0usize;
-
-        let entries = tar
-            .entries()
-            .map_err(|e| ArchiveError::Other(format!("TAR 解析失败：{e}")))?;
-        for item in entries {
-            let mut entry = match item {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            let path = match entry.path() {
-                Ok(p) => p.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            if !is_supported_image(&path) {
-                continue;
-            }
-            let out_file = tmp_dir.path().join(format!("img_{idx}"));
-            let mut f = File::create(&out_file)
-                .map_err(|e| ArchiveError::Other(format!("缓存图片失败：{e}")))?;
-            io::copy(&mut entry, &mut f)
-                .map_err(|e| ArchiveError::Other(format!("读取 TAR 条目失败：{e}")))?;
-
-            let size = entry.header().size().unwrap_or(0);
-            let mtime = entry.header().mtime().unwrap_or(0) as i64;
-            let id = format!("{idx}_{path}");
-            extracted_map.insert(id.clone(), out_file);
-            let (folder, name) = split_entry_path(&path);
-            images.push(ImageEntry {
-                id,
-                display_path: path,
-                name,
-                folder,
-                size,
-                last_modified: mtime,
-                archive_index: idx,
-            });
-            idx += 1;
-        }
-
         Ok(Self {
             name: archive_name,
-            _tmp_dir: tmp_dir,
-            extracted_map,
+            storage,
             images,
         })
     }
+}
+
+fn index_tar_images<R: Read>(
+    entries: tar::Entries<'_, R>,
+    mut record: impl FnMut(usize, &mut tar::Entry<'_, R>) -> io::Result<()>,
+) -> io::Result<Vec<ImageEntry>> {
+    let mut images = Vec::new();
+    for item in entries {
+        let mut entry = item?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().replace('\\', "/");
+        if !is_supported_image(&path) {
+            continue;
+        }
+        let idx = images.len();
+        record(idx, &mut entry)?;
+        let (folder, name) = split_entry_path(&path);
+        images.push(ImageEntry {
+            id: format!("{idx}_{path}"),
+            display_path: path,
+            name,
+            folder,
+            size: entry.size(),
+            last_modified: entry.header().mtime().unwrap_or(0) as i64,
+            archive_index: idx,
+        });
+    }
+    Ok(images)
 }
 
 impl ArchiveReader for TarArchiveReader {
@@ -770,8 +799,27 @@ impl ArchiveReader for TarArchiveReader {
     }
 
     fn read_entry_bytes(&self, entry: &ImageEntry) -> Option<Vec<u8>> {
-        let p = self.extracted_map.get(&entry.id)?;
-        std::fs::read(p).ok()
+        let idx = entry.archive_index;
+        let original = self.images.get(idx)?;
+        if entry.id != original.id {
+            return None;
+        }
+        match &self.storage {
+            TarStorage::Indexed { source, offsets } => {
+                let offset = *offsets.get(idx)?;
+                let size = usize::try_from(original.size).ok()?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).ok()?;
+                let mut file = source.lock().ok()?;
+                file.seek(SeekFrom::Start(offset)).ok()?;
+                (&mut *file)
+                    .take(original.size)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                (bytes.len() == size).then_some(bytes)
+            }
+            TarStorage::Extracted(dir) => std::fs::read(dir.path().join(format!("img_{idx}"))).ok(),
+        }
     }
 }
 
@@ -1027,6 +1075,12 @@ impl ArchiveReader for MergedArchiveReader {
     fn read_entry_bytes(&self, entry: &ImageEntry) -> Option<Vec<u8>> {
         let (r_idx, orig) = self.routing.get(&entry.id)?;
         self.sub_readers.get(*r_idx)?.read_entry_bytes(orig)
+    }
+
+    fn cancel_pending_reads(&self) {
+        for reader in &self.sub_readers {
+            reader.cancel_pending_reads();
+        }
     }
 }
 

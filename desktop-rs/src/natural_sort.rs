@@ -123,6 +123,9 @@ fn compare_ascii_num_chunks(a: &[char], b: &[char]) -> Ordering {
 /// Natural order comparison supporting Arabic digits (01 < 2 < 10)
 /// and Chinese numerals (第一章 < 第二章 < 第十章 < 第十一章 < 第二十三章).
 pub fn natural_compare(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
     let ca: Vec<char> = a.chars().collect();
     let cb: Vec<char> = b.chars().collect();
     let (la, lb) = (ca.len(), cb.len());
